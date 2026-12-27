@@ -79,7 +79,7 @@ def mqtt_publish(sock: socket.socket, topic: str, payload: str) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Vaka MQTT telemetry CSV logger + truth labeller")
-    parser.add_argument("--host", default="127.0.0.1", help="MQTT broker host/IP")
+    parser.add_argument("--host", default="test.mosquitto.org", help="MQTT broker host/IP")
     parser.add_argument("--port", type=int, default=1883, help="MQTT broker port")
     parser.add_argument("--prefix", default="vaka", help="Topic prefix (default: vaka)")
     parser.add_argument("--out", type=Path, default=Path("mqtt_session.csv"), help="Output CSV path")

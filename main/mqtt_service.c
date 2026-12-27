@@ -96,12 +96,16 @@ void vaka_mqtt_load_config(vaka_mqtt_config_t *out)
         return;
     }
     memset(out, 0, sizeof(*out));
+    strlcpy(out->host, "test.mosquitto.org", sizeof(out->host));
     out->port = 1883U;
     strlcpy(out->topic_prefix, "vaka", sizeof(out->topic_prefix));
 
     if (nvs_open(MQTT_NVS_NS, NVS_READONLY, &nvs) == ESP_OK) {
         size_t sz = sizeof(out->host);
-        (void)nvs_get_str(nvs, "host", out->host, &sz);
+        if (nvs_get_str(nvs, "host", out->host, &sz) != ESP_OK ||
+            out->host[0] == '\0') {
+            strlcpy(out->host, "test.mosquitto.org", sizeof(out->host));
+        }
         (void)nvs_get_u16(nvs, "port", &out->port);
         sz = sizeof(out->topic_prefix);
         if (nvs_get_str(nvs, "prefix", out->topic_prefix, &sz) != ESP_OK ||

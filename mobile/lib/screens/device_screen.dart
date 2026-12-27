@@ -36,7 +36,7 @@ class _DeviceScreenState extends State<DeviceScreen> {
     _annotationFocus = FocusNode();
     _ssidController = TextEditingController();
     _passController = TextEditingController();
-    _mqttHostController = TextEditingController();
+    _mqttHostController = TextEditingController(text: 'test.mosquitto.org');
     _mqttPortController = TextEditingController(text: '1883');
     _mqttPrefixController = TextEditingController(text: 'vaka');
     _lastAnnotation = widget.controller.info?.manualAnnotation ?? '';

@@ -18,6 +18,19 @@ class ConnectScreen extends StatefulWidget {
 
 class _ConnectScreenState extends State<ConnectScreen> {
   bool _hasScanned = false;
+  late final TextEditingController _wsHostController;
+
+  @override
+  void initState() {
+    super.initState();
+    _wsHostController = TextEditingController(text: 'vaka.local');
+  }
+
+  @override
+  void dispose() {
+    _wsHostController.dispose();
+    super.dispose();
+  }
 
   Future<void> _toggleScan() async {
     final controller = widget.controller;
@@ -144,7 +157,38 @@ class _ConnectScreenState extends State<ConnectScreen> {
                           ),
                         ),
                       ],
-                      const SizedBox(height: 26),
+                      const SizedBox(height: 20),
+                      VakaCard(
+                        padding: const EdgeInsets.all(16),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: <Widget>[
+                            const MicroLabel('Or connect over Wi-Fi (WebSocket)'),
+                            const SizedBox(height: 10),
+                            TextField(
+                              controller: _wsHostController,
+                              textInputAction: TextInputAction.done,
+                              onSubmitted: (value) =>
+                                  controller.connectWebSocket(value),
+                              decoration: const InputDecoration(
+                                labelText: 'Hostname or IP',
+                                hintText: 'vaka.local',
+                              ),
+                            ),
+                            const SizedBox(height: 10),
+                            OutlinedButton.icon(
+                              onPressed: controller.isConnecting
+                                  ? null
+                                  : () => controller.connectWebSocket(
+                                        _wsHostController.text,
+                                      ),
+                              icon: const Icon(Icons.wifi_rounded, size: 18),
+                              label: const Text('Connect via Wi-Fi'),
+                            ),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(height: 22),
                       if (devices.isNotEmpty) ...<Widget>[
                         SectionHeader(
                           title: 'Nearby',

@@ -9,6 +9,13 @@ menu "Vaka CSI Radar Configuration"
             the existing 4-state FSM. Does not alter FSM decisions or BLE v2
             characteristics (0002-0006); exposes optional characteristic 0007.
 
+    config VAKA_WS_ENABLE
+        bool "Enable headless WebSocket API (ws://vaka.local/ws, no webpage)"
+        default y
+        help
+            Starts an esp_http_server WebSocket endpoint at /ws plus a minimal
+            UDP mDNS responder for vaka.local. Serves JSON telemetry only (no HTML).
+
     config VAKA_RAW_LOG_INTERVAL_US
         int "Minimum interval between serial CSI_DATA rows (us)"
         range 10000 500000

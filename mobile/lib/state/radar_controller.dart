@@ -1,5 +1,6 @@
 import 'dart:async';
-import 'dart:io' show Directory, File, Platform;
+import 'dart:convert';
+import 'dart:io' show Directory, File, Platform, WebSocket;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter_reactive_ble/flutter_reactive_ble.dart';
@@ -91,6 +92,14 @@ class RadarController extends ChangeNotifier {
   bool _csvRecording = false;
   bool get csvRecording => _csvRecording;
   int get csvRowCount => _csvRows.length;
+
+  // Optional WebSocket backend client (`ws://vaka.local/ws`, same UI).
+  WebSocket? _ws;
+  StreamSubscription<dynamic>? _wsSub;
+  bool _wsConnected = false;
+  bool get isWebSocket => _wsConnected;
+  String _wsHost = 'vaka.local';
+  String get wsHost => _wsHost;
 
   final List<AmplitudeFrame> _amplitudeHistory = [];
   List<AmplitudeFrame> get amplitudeHistory =>
@@ -305,6 +314,176 @@ class RadarController extends ChangeNotifier {
     );
   }
 
+  Future<void> connectWebSocket(String host) async {
+    if (isConnected || isConnecting) return;
+    stopScan();
+    final clean = host.trim().isEmpty ? 'vaka.local' : host.trim();
+    final url = clean.startsWith('ws://') || clean.startsWith('wss://')
+        ? clean
+        : 'ws://$clean/ws';
+    _wsHost = clean;
+    _errorMessage = null;
+    _phase = ConnectionPhase.connecting;
+    _connectedName = 'Vaka Wi-Fi';
+    notifyListeners();
+    try {
+      final socket = await WebSocket.connect(
+        url,
+      ).timeout(const Duration(seconds: 6));
+      if (_disposed) {
+        await socket.close();
+        return;
+      }
+      _ws = socket;
+      _wsConnected = true;
+      _connectedId = url;
+      _phase = ConnectionPhase.connected;
+      _shadowAvailable = true;
+      _telemetry = null;
+      _shadow = null;
+      _info = null;
+      _config = ConfigPacket.defaults();
+      _scoreHistory.clear();
+      _lastTelemetryAt = null;
+      _lastShadowAt = null;
+      _wsSub?.cancel();
+      _wsSub = socket.listen(
+        _handleWsMessage,
+        onDone: () {
+          if (_wsConnected && !_disposed) {
+            _handleWsClosed('WebSocket connection closed.');
+          }
+        },
+        onError: (Object error) {
+          if (_wsConnected && !_disposed) {
+            _handleWsClosed('WebSocket error: $error');
+          }
+        },
+      );
+      notifyListeners();
+    } catch (error) {
+      if (_disposed) return;
+      _ws = null;
+      _wsConnected = false;
+      _phase = ConnectionPhase.idle;
+      _errorMessage = 'Could not reach $url: $error';
+      notifyListeners();
+    }
+  }
+
+  void _handleWsClosed(String message) {
+    _wsSub?.cancel();
+    _wsSub = null;
+    _ws = null;
+    _wsConnected = false;
+    _phase = ConnectionPhase.idle;
+    _connectedId = null;
+    _errorMessage = message;
+    notifyListeners();
+  }
+
+  void _handleWsMessage(dynamic raw) {
+    if (_disposed || raw is! String) return;
+    try {
+      final map = json.decode(raw) as Map<String, dynamic>;
+      final fsm = PresenceState.fromCode(_wsStateCode(map['fsm'] as String?));
+      final ml = PresenceState.fromCode(_wsStateCode(map['ml'] as String?));
+      final baseline = map['baseline'] == true;
+      final detect = map['detect'] == true;
+      final calPct = (map['cal_pct'] as num?)?.toInt() ?? 0;
+      final flags =
+          (detect ? TelemetryFlags.detectionEnabled : 0) |
+          (baseline ? TelemetryFlags.baselineReady : 0) |
+          TelemetryFlags.wifiConnected;
+      final telem = TelemetryPacket(
+        version: RadarGatt.protocolVersion,
+        presenceState: fsm,
+        calibrationPercent: calPct,
+        numSubcarriers: (map['num_sc'] as num?)?.toInt() ?? 0,
+        validSubcarriers: (map['valid_sc'] as num?)?.toInt() ?? 0,
+        flags: flags,
+        guidedStage: GuidedStage.idle,
+        setupQualityScore: 0,
+        motionScore: (map['motion'] as num?)?.toDouble() ?? 0.0,
+        occupancyScore: (map['occ'] as num?)?.toDouble() ?? 0.0,
+        microScore: (map['micro'] as num?)?.toDouble() ?? 0.0,
+        stabilityScore: (map['stab'] as num?)?.toDouble() ?? 0.0,
+        packetRateHz: (map['rate_hz'] as num?)?.toDouble() ?? 0.0,
+        rssiAvg: (map['rssi'] as num?)?.toDouble() ?? -127.0,
+        motionEnergy: 0.0,
+        occupancyEnergy: 0.0,
+        microEnergy: 0.0,
+        motionThreshold: _config?.motionThreshold ?? 1.05,
+        microThreshold: _config?.microEnter ?? 1.11,
+        processedFrameCount: (map['ts_us'] as num?)?.toInt() ?? 0,
+        stateEventCount: 0,
+        guidedStageSamples: 0,
+        queueDrops: 0,
+        guidedSuggestedMotionThreshold: 0.0,
+        guidedSuggestedPresenceEnter: 0.0,
+        guidedSuggestedMicroEnter: 0.0,
+        guidedMotionContrast: 0.0,
+        guidedStaticContrast: 0.0,
+        guidedMicroContrast: 0.0,
+      );
+      final shFlags =
+          ((map['sh_ready'] == true) ? ShadowFlags.ready : 0) |
+          ((map['breath_ready'] == true) ? ShadowFlags.breathReady : 0) |
+          ((map['trained'] == true) ? ShadowFlags.trained : 0) |
+          ((map['agree'] == true) ? ShadowFlags.agree : 0);
+      final sh = ShadowTelemetry(
+        version: RadarGatt.shadowProtocolVersion,
+        mlState: ml,
+        fsmState: fsm,
+        flags: shFlags,
+        mlConfidence: (map['ml_conf'] as num?)?.toDouble() ?? 0.0,
+        dopplerBreathPower: (map['d_breath'] as num?)?.toDouble() ?? 0.0,
+        dopplerMicroPower: (map['d_micro'] as num?)?.toDouble() ?? 0.0,
+        dopplerMacroPower: (map['d_macro'] as num?)?.toDouble() ?? 0.0,
+        breathingBpm: (map['bpm'] as num?)?.toDouble() ?? 0.0,
+        breathPeakRatio: 0.0,
+        phaseVar: (map['ph_var'] as num?)?.toDouble() ?? 0.0,
+        inferenceCount: (map['inf_cnt'] as num?)?.toInt() ?? 0,
+      );
+      _info = InfoPacket(
+        version: RadarGatt.protocolVersion,
+        wifiRole: (map['role'] == 'dedicated_ap')
+            ? WifiRole.dedicatedAp
+            : WifiRole.sensorSta,
+        wifiConnected: true,
+        firmwareVersion: 'ws',
+        deviceName: 'Vaka Wi-Fi',
+        remoteAddr: (map['ip'] as String?) ?? _wsHost,
+        setupQuality: 'live',
+        setupStep: '',
+        setupReason: '',
+        guidedProfileMode: 'ws',
+        guidedResult: 'ws',
+        manualAnnotation: (map['truth'] as String?) ?? 'none',
+      );
+      _config = (_config ?? ConfigPacket.defaults()).copyWith(
+        detectionEnabled: detect,
+      );
+      _handleShadow(sh);
+      _handleTelemetry(telem);
+    } catch (_) {
+      // Ignore malformed JSON frames.
+    }
+  }
+
+  static int _wsStateCode(String? label) => switch (label) {
+    'presence' => 1,
+    'micro_motion' => 2,
+    'motion' => 3,
+    _ => 0,
+  };
+
+  void _sendWsCmd(String cmd) {
+    final socket = _ws;
+    if (!_wsConnected || socket == null) return;
+    socket.add(cmd);
+  }
+
   void _handleDisconnected({required bool wasConnected}) {
     _connectTimer?.cancel();
     _connectTimer = null;
@@ -332,6 +511,11 @@ class RadarController extends ChangeNotifier {
     _stalenessTimer?.cancel();
     _pollTimer = null;
     _stalenessTimer = null;
+    _wsSub?.cancel();
+    _wsSub = null;
+    _ws?.close();
+    _ws = null;
+    _wsConnected = false;
     _service.disconnect();
     _phase = ConnectionPhase.idle;
     _connectedId = null;
@@ -540,6 +724,10 @@ class RadarController extends ChangeNotifier {
   }
 
   Future<void> setDetection(bool enabled) async {
+    if (_wsConnected) {
+      _sendWsCmd(enabled ? 'detect:1' : 'detect:0');
+      return;
+    }
     final current = _config ?? ConfigPacket.defaults();
     await writeConfig(current.copyWith(detectionEnabled: enabled));
   }
@@ -550,6 +738,10 @@ class RadarController extends ChangeNotifier {
   }
 
   Future<void> setRawLogging(bool enabled) async {
+    if (_wsConnected) {
+      _sendWsCmd(enabled ? 'raw:1' : 'raw:0');
+      return;
+    }
     final current = _config ?? ConfigPacket.defaults();
     await writeConfig(current.copyWith(rawLoggingEnabled: enabled));
   }
@@ -603,6 +795,10 @@ class RadarController extends ChangeNotifier {
   }
 
   Future<void> setAnnotation(String annotation) async {
+    if (_wsConnected) {
+      _sendWsCmd('truth:${annotation.trim().isEmpty ? 'none' : annotation.trim()}');
+      return;
+    }
     await _sendCommand(RadarCommands.annotation(annotation));
     await _refreshInfo(silent: true);
   }
@@ -615,6 +811,10 @@ class RadarController extends ChangeNotifier {
   }
 
   Future<void> setWifiRole(WifiRole role) async {
+    if (_wsConnected) {
+      _sendWsCmd(role == WifiRole.dedicatedAp ? 'role:ap' : 'role:sta');
+      return;
+    }
     await _sendCommand(RadarCommands.wifiRole(role));
   }
 
@@ -689,6 +889,10 @@ class RadarController extends ChangeNotifier {
   }
 
   Future<void> recalibrate() async {
+    if (_wsConnected) {
+      _sendWsCmd('recal');
+      return;
+    }
     await _sendCommand(RadarCommands.simple(RadarCommands.opRecalibrate));
     await _refreshInfo(silent: true);
   }
@@ -728,6 +932,8 @@ class RadarController extends ChangeNotifier {
     _connectTimer?.cancel();
     _pollTimer?.cancel();
     _stalenessTimer?.cancel();
+    _wsSub?.cancel();
+    _ws?.close();
     _service.dispose();
     super.dispose();
   }

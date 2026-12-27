@@ -7,6 +7,7 @@ idf_component_register(
         "csi_ml.c"
         "csi_shadow.c"
         "mqtt_service.c"
+        "ws_service.c"
     INCLUDE_DIRS
         "."
     REQUIRES
@@ -15,6 +16,7 @@ idf_component_register(
         esp_netif
         esp_event
         esp_timer
+        esp_http_server
         bt
         esp_coex
         log

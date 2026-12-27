@@ -15,7 +15,9 @@
 #include "esp_log.h"
 #include "ble_service.h"
 #include "mqtt_service.h"
+#include "ws_service.h"
 #include "nvs_flash.h"
+#include "sdkconfig.h"
 #include "wifi_csi.h"
 #include <stdbool.h>
 #include <stdio.h>
@@ -87,4 +89,11 @@ void app_main(void) {
       ESP_ERROR_CHECK(ble_service_start());
     }
   }
+
+#ifdef CONFIG_VAKA_WS_ENABLE
+  /* Headless WebSocket API (ws://vaka.local/ws, no webpage) */
+  if (vaka_ws_service_start() != ESP_OK) {
+    ESP_LOGW(TAG, "WebSocket API failed to start; BLE/MQTT unaffected.");
+  }
+#endif
 }

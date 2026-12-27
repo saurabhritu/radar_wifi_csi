@@ -568,6 +568,13 @@ class RadarController extends ChangeNotifier {
     await _refreshInfo(silent: true);
   }
 
+  Future<void> setWifiCredentials(String ssid, String password) async {
+    final cleanSsid = ssid.trim();
+    if (cleanSsid.isEmpty) return;
+    await _sendCommand(RadarCommands.wifiCreds(cleanSsid, password));
+    await _refreshInfo(silent: true);
+  }
+
   Future<void> recalibrate() async {
     await _sendCommand(RadarCommands.simple(RadarCommands.opRecalibrate));
     await _refreshInfo(silent: true);

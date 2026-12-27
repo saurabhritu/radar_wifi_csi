@@ -88,6 +88,7 @@ enum {
     CMD_SET_MANUAL_ANNOTATION = 0x0A,
     CMD_SET_NOTCH_HZ = 0x0B,
     CMD_SET_MOTION_THRESHOLD = 0x0C,
+    CMD_SET_WIFI_CREDS = 0x0D,
 };
 
 /* Config flags. */
@@ -186,7 +187,7 @@ static const esp_gatts_attr_db_t s_gatt_db[IDX_NB] = {
     [IDX_CMD_VAL] = {
         {ESP_GATT_RSP_BY_APP},
         {ESP_UUID_LEN_128, (uint8_t *)CMD_UUID128, ESP_GATT_PERM_WRITE,
-         CSI_MANUAL_ANNOTATION_MAX, 0, NULL},
+         100U, 0, NULL},
     },
     [IDX_AMPL_CHAR] = {
         {ESP_GATT_AUTO_RSP},
@@ -780,6 +781,34 @@ static esp_gatt_status_t apply_command(const uint8_t *data, uint16_t len)
         }
         csi_engine_set_motion_threshold(get_f32(data + 1));
         break;
+    case CMD_SET_WIFI_CREDS: {
+        char ssid[33];
+        char pass[65];
+        uint8_t ssid_len;
+        uint8_t pass_len;
+
+        if (len < 3U) {
+            return ESP_GATT_INVALID_ATTR_LEN;
+        }
+        ssid_len = data[1];
+        if (ssid_len == 0U || ssid_len > 32U || (uint16_t)(2U + ssid_len + 1U) > len) {
+            return ESP_GATT_INVALID_ATTR_LEN;
+        }
+        pass_len = data[2U + ssid_len];
+        if (pass_len > 64U || (uint16_t)(3U + ssid_len + pass_len) > len) {
+            return ESP_GATT_INVALID_ATTR_LEN;
+        }
+        memcpy(ssid, data + 2U, ssid_len);
+        ssid[ssid_len] = '\0';
+        if (pass_len > 0U) {
+            memcpy(pass, data + 3U + ssid_len, pass_len);
+        }
+        pass[pass_len] = '\0';
+        if (csi_engine_set_wifi_credentials(ssid, pass) != ESP_OK) {
+            return ESP_GATT_INTERNAL_ERROR;
+        }
+        break;
+    }
     default:
         ESP_LOGW(TAG, "Unknown BLE command 0x%02x", opcode);
         return ESP_GATT_REQ_NOT_SUPPORTED;

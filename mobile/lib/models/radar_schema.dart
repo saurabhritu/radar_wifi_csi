@@ -546,6 +546,7 @@ class RadarCommands {
   static const int opSetAnnotation = 0x0A;
   static const int opSetNotchHz = 0x0B;
   static const int opSetMotionThreshold = 0x0C;
+  static const int opSetWifiCreds = 0x0D;
 
   static Uint8List simple(int opcode) => Uint8List.fromList([opcode]);
 
@@ -567,6 +568,23 @@ class RadarCommands {
     final out = Uint8List(1 + len);
     out[0] = opSetAnnotation;
     out.setRange(1, 1 + len, bytes);
+    return out;
+  }
+
+  /// Build `[0x0D][ssidLen][ssidUtf8][passLen][passUtf8]` payload.
+  static Uint8List wifiCreds(String ssid, String password) {
+    final ssidBytes = utf8.encode(ssid.trim());
+    final passBytes = utf8.encode(password);
+    final sLen = ssidBytes.length > 32 ? 32 : ssidBytes.length;
+    final pLen = passBytes.length > 64 ? 64 : passBytes.length;
+    final out = Uint8List(3 + sLen + pLen);
+    out[0] = opSetWifiCreds;
+    out[1] = sLen;
+    out.setRange(2, 2 + sLen, ssidBytes);
+    out[2 + sLen] = pLen;
+    if (pLen > 0) {
+      out.setRange(3 + sLen, 3 + sLen + pLen, passBytes);
+    }
     return out;
   }
 }

@@ -211,6 +211,11 @@ void csi_engine_set_detection_enabled(bool enabled);
  */
 void csi_engine_set_notch(float freq_hz);
 
+/**
+ * @brief Persist STA Wi-Fi credentials to NVS and reconnect immediately.
+ */
+esp_err_t csi_engine_set_wifi_credentials(const char *ssid, const char *password);
+
 void csi_engine_guided_setup_start(void);
 void csi_engine_guided_setup_advance(void);
 void csi_engine_guided_setup_cancel(void);

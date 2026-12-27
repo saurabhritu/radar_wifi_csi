@@ -18,6 +18,10 @@ class DeviceScreen extends StatefulWidget {
 class _DeviceScreenState extends State<DeviceScreen> {
   late final TextEditingController _annotationController;
   late final FocusNode _annotationFocus;
+  late final TextEditingController _ssidController;
+  late final TextEditingController _passController;
+  bool _obscurePass = true;
+  bool _savingWifi = false;
   String _lastAnnotation = '';
 
   @override
@@ -25,6 +29,8 @@ class _DeviceScreenState extends State<DeviceScreen> {
     super.initState();
     _annotationController = TextEditingController();
     _annotationFocus = FocusNode();
+    _ssidController = TextEditingController();
+    _passController = TextEditingController();
     _lastAnnotation = widget.controller.info?.manualAnnotation ?? '';
     _annotationController.text = _lastAnnotation;
     widget.controller.addListener(_syncAnnotation);
@@ -35,7 +41,39 @@ class _DeviceScreenState extends State<DeviceScreen> {
     widget.controller.removeListener(_syncAnnotation);
     _annotationController.dispose();
     _annotationFocus.dispose();
+    _ssidController.dispose();
+    _passController.dispose();
     super.dispose();
+  }
+
+  Future<void> _saveWifi() async {
+    final ssid = _ssidController.text.trim();
+    final pass = _passController.text;
+    if (ssid.isEmpty) {
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(
+          const SnackBar(
+            content: Text('Enter your 2.4 GHz router Wi-Fi name (SSID).'),
+            duration: Duration(seconds: 2),
+          ),
+        );
+      return;
+    }
+    FocusScope.of(context).unfocus();
+    setState(() => _savingWifi = true);
+    await widget.controller.setWifiCredentials(ssid, pass);
+    if (mounted) {
+      setState(() => _savingWifi = false);
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(
+          SnackBar(
+            content: Text('Wi-Fi saved ($ssid). Connecting…'),
+            duration: const Duration(seconds: 3),
+          ),
+        );
+    }
   }
 
   void _syncAnnotation() {
@@ -198,6 +236,63 @@ class _DeviceScreenState extends State<DeviceScreen> {
               const SizedBox(height: 14),
               _ReadinessCard(controller: controller),
               const SizedBox(height: 14),
+              if (info?.wifiRole != WifiRole.dedicatedAp) ...<Widget>[
+                VakaCard(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: <Widget>[
+                      Text(
+                        'Router Wi-Fi',
+                        style: Theme.of(context).textTheme.titleLarge,
+                      ),
+                      const SizedBox(height: 6),
+                      Text(
+                        'Connect the radar directly to a 2.4 GHz Wi-Fi router. '
+                        'Credentials are saved in flash (NVS) across reboots.',
+                        style: Theme.of(context).textTheme.bodySmall,
+                      ),
+                      const SizedBox(height: 14),
+                      TextField(
+                        controller: _ssidController,
+                        textInputAction: TextInputAction.next,
+                        decoration: const InputDecoration(
+                          labelText: 'Wi-Fi SSID (2.4 GHz)',
+                          hintText: 'Your router name',
+                        ),
+                      ),
+                      const SizedBox(height: 12),
+                      TextField(
+                        controller: _passController,
+                        obscureText: _obscurePass,
+                        textInputAction: TextInputAction.done,
+                        onSubmitted: (_) => _saveWifi(),
+                        decoration: InputDecoration(
+                          labelText: 'Password',
+                          hintText: 'Leave empty for open network',
+                          suffixIcon: IconButton(
+                            onPressed: () =>
+                                setState(() => _obscurePass = !_obscurePass),
+                            icon: Icon(
+                              _obscurePass
+                                  ? Icons.visibility_outlined
+                                  : Icons.visibility_off_outlined,
+                              size: 18,
+                            ),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(height: 14),
+                      VakaPrimaryButton(
+                        label: 'Save & connect',
+                        icon: Icons.wifi_rounded,
+                        loading: _savingWifi,
+                        onPressed: controller.isConnected ? _saveWifi : null,
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(height: 14),
+              ],
               VakaCard(
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.stretch,

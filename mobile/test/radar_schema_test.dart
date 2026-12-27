@@ -247,6 +247,12 @@ void main() {
       expect(ascii.decode(annotation.sublist(1)), 'hallway_south');
       final longAnnotation = RadarCommands.annotation('a' * 40);
       expect(longAnnotation.length, 24);
+      final wifi = RadarCommands.wifiCreds('MyRouter24', 's3cr3t!');
+      expect(wifi[0], RadarCommands.opSetWifiCreds);
+      expect(wifi[1], 10);
+      expect(utf8.decode(wifi.sublist(2, 12)), 'MyRouter24');
+      expect(wifi[12], 7);
+      expect(utf8.decode(wifi.sublist(13)), 's3cr3t!');
     });
   });
 

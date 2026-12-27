@@ -36,6 +36,7 @@
 #include "esp_wifi.h"
 #include "lwip/inet.h"
 #include "lwip/sockets.h"
+#include "nvs.h"
 #include "sdkconfig.h"
 #include "wifi_csi.h"
 #ifdef CONFIG_VAKA_SHADOW_ENABLE
@@ -1996,10 +1997,28 @@ esp_err_t csi_engine_init(const csi_config_t *cfg)
         ESP_ERROR_CHECK(esp_event_handler_register(
             IP_EVENT, IP_EVENT_STA_GOT_IP, &wifi_event_handler, NULL));
 
-        strlcpy((char *)wifi_cfg.sta.ssid, cfg->ssid, sizeof(wifi_cfg.sta.ssid));
-        strlcpy((char *)wifi_cfg.sta.password,
-                cfg->password ? cfg->password : "",
-                sizeof(wifi_cfg.sta.password));
+        char active_ssid[33];
+        char active_pass[65];
+        nvs_handle_t nvs;
+
+        strlcpy(active_ssid, cfg->ssid ? cfg->ssid : "", sizeof(active_ssid));
+        strlcpy(active_pass, cfg->password ? cfg->password : "", sizeof(active_pass));
+        if (nvs_open("vaka_wifi", NVS_READONLY, &nvs) == ESP_OK) {
+            size_t ssid_sz = sizeof(active_ssid);
+            size_t pass_sz = sizeof(active_pass);
+            if (nvs_get_str(nvs, "ssid", active_ssid, &ssid_sz) == ESP_OK &&
+                active_ssid[0] != '\0') {
+                (void)nvs_get_str(nvs, "pass", active_pass, &pass_sz);
+                ESP_LOGI(TAG, "Loaded STA Wi-Fi SSID '%s' from NVS", active_ssid);
+            } else {
+                strlcpy(active_ssid, cfg->ssid ? cfg->ssid : "", sizeof(active_ssid));
+                strlcpy(active_pass, cfg->password ? cfg->password : "", sizeof(active_pass));
+            }
+            nvs_close(nvs);
+        }
+
+        strlcpy((char *)wifi_cfg.sta.ssid, active_ssid, sizeof(wifi_cfg.sta.ssid));
+        strlcpy((char *)wifi_cfg.sta.password, active_pass, sizeof(wifi_cfg.sta.password));
         wifi_cfg.sta.threshold.authmode = WIFI_AUTH_OPEN;
         wifi_cfg.sta.pmf_cfg.capable = true;
         wifi_cfg.sta.pmf_cfg.required = false;
@@ -2021,7 +2040,7 @@ esp_err_t csi_engine_init(const csi_config_t *cfg)
                                    pdFALSE, pdFALSE,
                                    pdMS_TO_TICKS(15000));
         if (!(bits & WIFI_CONNECTED_BIT)) {
-            ESP_LOGE(TAG, "Failed to connect to AP '%s'.", cfg->ssid);
+            ESP_LOGE(TAG, "Failed to connect to AP '%s'.", active_ssid);
         }
 
 #ifdef CONFIG_VAKA_SHADOW_ENABLE
@@ -2522,4 +2541,58 @@ void csi_engine_guided_setup_start_sampling(void)
     xSemaphoreGive(s_mutex);
 
     ESP_LOGI(TAG, "Guided setup sampling started.");
+}
+
+esp_err_t csi_engine_set_wifi_credentials(const char *ssid, const char *password)
+{
+    nvs_handle_t nvs;
+    wifi_config_t wifi_cfg;
+    esp_err_t err;
+
+    if (!ssid || ssid[0] == '\0') {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (s_wifi_role != CSI_WIFI_ROLE_SENSOR_STA) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    err = nvs_open("vaka_wifi", NVS_READWRITE, &nvs);
+    if (err != ESP_OK) {
+        return err;
+    }
+    err = nvs_set_str(nvs, "ssid", ssid);
+    if (err == ESP_OK) {
+        err = nvs_set_str(nvs, "pass", password ? password : "");
+    }
+    if (err == ESP_OK) {
+        err = nvs_commit(nvs);
+    }
+    nvs_close(nvs);
+    if (err != ESP_OK) {
+        return err;
+    }
+
+    memset(&wifi_cfg, 0, sizeof(wifi_cfg));
+    strlcpy((char *)wifi_cfg.sta.ssid, ssid, sizeof(wifi_cfg.sta.ssid));
+    strlcpy((char *)wifi_cfg.sta.password,
+            password ? password : "",
+            sizeof(wifi_cfg.sta.password));
+    wifi_cfg.sta.threshold.authmode = WIFI_AUTH_OPEN;
+    wifi_cfg.sta.pmf_cfg.capable = true;
+    wifi_cfg.sta.pmf_cfg.required = false;
+
+    s_retry_cnt = 0;
+    s_null_frame_ready = false;
+    s_ap_bssid_valid = false;
+    s_wifi_is_connected = false;
+    if (s_wifi_event_group) {
+        xEventGroupClearBits(s_wifi_event_group, WIFI_CONNECTED_BIT | WIFI_FAIL_BIT);
+    }
+    (void)esp_wifi_disconnect();
+    err = esp_wifi_set_config(WIFI_IF_STA, &wifi_cfg);
+    if (err != ESP_OK) {
+        return err;
+    }
+    ESP_LOGI(TAG, "Updated STA Wi-Fi SSID '%s' (saved to NVS); reconnecting", ssid);
+    return esp_wifi_connect();
 }

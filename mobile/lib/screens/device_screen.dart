@@ -571,17 +571,33 @@ class _DeviceScreenState extends State<DeviceScreen> {
                           : null,
                     ),
                     const SizedBox(height: 8),
-                    OutlinedButton(
-                      onPressed: controller.isConnected && !_savingMqtt
-                          ? () => _saveMqttAndSwitch(targetMode: 2)
-                          : null,
-                      child: const Text('BLE + MQTT'),
+                    Row(
+                      children: <Widget>[
+                        Expanded(
+                          child: OutlinedButton(
+                            onPressed: controller.isConnected && !_savingMqtt
+                                ? () => _saveMqttAndSwitch(targetMode: 2)
+                                : null,
+                            child: const Text('BLE + MQTT'),
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: OutlinedButton(
+                            onPressed: controller.isConnected && !_savingMqtt
+                                ? () => widget.controller.setTransportMode(0)
+                                : null,
+                            child: const Text('BLE only'),
+                          ),
+                        ),
+                      ],
                     ),
                   ],
                 ),
               ),
               const SizedBox(height: 14),
-              if (info?.wifiRole != WifiRole.dedicatedAp) ...<Widget>[
+              if (info?.wifiRole != WifiRole.dedicatedAp &&
+                  !controller.isRemoteStream) ...<Widget>[
                 VakaCard(
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.stretch,

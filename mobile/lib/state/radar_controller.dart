@@ -929,7 +929,7 @@ class RadarController extends ChangeNotifier {
   }
 
   Future<void> _sendCommand(Uint8List command) async {
-    if (!isConnected) return;
+    if (!isConnected || isRemoteStream) return;
     try {
       await _service.sendCommand(command);
     } catch (error) {
@@ -1040,6 +1040,16 @@ class RadarController extends ChangeNotifier {
     bool switchToMqtt = true,
     int? targetMode,
   }) async {
+    final mode = targetMode ?? (switchToMqtt ? 1 : 0);
+    if (isRemoteStream) {
+      final cmd = switch (mode) {
+        1 => 'transport:mqtt',
+        2 => 'transport:both',
+        _ => 'transport:ble',
+      };
+      _sendRemoteCmd(cmd);
+      return;
+    }
     final cleanHost = host.trim();
     if (cleanHost.isEmpty) return;
     await _sendCommand(
@@ -1051,6 +1061,19 @@ class RadarController extends ChangeNotifier {
         targetMode: targetMode,
       ),
     );
+  }
+
+  Future<void> setTransportMode(int mode) async {
+    if (isRemoteStream) {
+      final cmd = switch (mode) {
+        1 => 'transport:mqtt',
+        2 => 'transport:both',
+        _ => 'transport:ble',
+      };
+      _sendRemoteCmd(cmd);
+      return;
+    }
+    await _sendCommand(RadarCommands.transportMode(mode));
   }
 
   void startCsvRecording() {

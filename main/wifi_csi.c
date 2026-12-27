@@ -1933,6 +1933,19 @@ esp_err_t csi_engine_init(const csi_config_t *cfg)
     s_raw_logging_enabled = cfg->raw_logging_enabled;
     s_detection_enabled = false;
     s_wifi_role = cfg->wifi_role;
+    {
+        nvs_handle_t role_nvs;
+        uint8_t saved_role = 0xFFU;
+        if (nvs_open("vaka_wifi", NVS_READONLY, &role_nvs) == ESP_OK) {
+            if (nvs_get_u8(role_nvs, "role", &saved_role) == ESP_OK &&
+                saved_role <= (uint8_t)CSI_WIFI_ROLE_DEDICATED_AP) {
+                s_wifi_role = (csi_wifi_role_t)saved_role;
+                ESP_LOGI(TAG, "Loaded Wi-Fi role '%s' from NVS",
+                         csi_wifi_role_to_string(s_wifi_role));
+            }
+            nvs_close(role_nvs);
+        }
+    }
     s_ap_channel = clamp_ap_channel(cfg->ap_channel);
     s_ap_broadcast_interval_ms =
         clamp_ap_broadcast_interval(cfg->ap_broadcast_interval_ms);
@@ -2595,4 +2608,29 @@ esp_err_t csi_engine_set_wifi_credentials(const char *ssid, const char *password
     }
     ESP_LOGI(TAG, "Updated STA Wi-Fi SSID '%s' (saved to NVS); reconnecting", ssid);
     return esp_wifi_connect();
+}
+
+esp_err_t csi_engine_set_wifi_role(csi_wifi_role_t role)
+{
+    nvs_handle_t nvs;
+    esp_err_t err;
+
+    if ((role != CSI_WIFI_ROLE_SENSOR_STA) &&
+        (role != CSI_WIFI_ROLE_DEDICATED_AP)) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    err = nvs_open("vaka_wifi", NVS_READWRITE, &nvs);
+    if (err != ESP_OK) {
+        return err;
+    }
+    err = nvs_set_u8(nvs, "role", (uint8_t)role);
+    if (err == ESP_OK) {
+        err = nvs_commit(nvs);
+    }
+    nvs_close(nvs);
+    if (err == ESP_OK) {
+        ESP_LOGI(TAG, "Saved Wi-Fi role '%s' to NVS", csi_wifi_role_to_string(role));
+    }
+    return err;
 }

@@ -547,6 +547,7 @@ class RadarCommands {
   static const int opSetNotchHz = 0x0B;
   static const int opSetMotionThreshold = 0x0C;
   static const int opSetWifiCreds = 0x0D;
+  static const int opSetWifiRole = 0x0E;
 
   static Uint8List simple(int opcode) => Uint8List.fromList([opcode]);
 
@@ -587,4 +588,8 @@ class RadarCommands {
     }
     return out;
   }
+
+  /// Build `[0x0E][role]` payload (0 = sensor STA, 1 = dedicated AP).
+  static Uint8List wifiRole(WifiRole role) =>
+      Uint8List.fromList([opSetWifiRole, role.code]);
 }

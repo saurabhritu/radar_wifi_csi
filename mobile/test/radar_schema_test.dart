@@ -253,6 +253,8 @@ void main() {
       expect(utf8.decode(wifi.sublist(2, 12)), 'MyRouter24');
       expect(wifi[12], 7);
       expect(utf8.decode(wifi.sublist(13)), 's3cr3t!');
+      expect(RadarCommands.wifiRole(WifiRole.dedicatedAp), <int>[0x0E, 1]);
+      expect(RadarCommands.wifiRole(WifiRole.sensorSta), <int>[0x0E, 0]);
     });
   });
 

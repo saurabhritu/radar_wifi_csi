@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io' show Directory, File, Platform;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter_reactive_ble/flutter_reactive_ble.dart';
@@ -78,6 +79,18 @@ class RadarController extends ChangeNotifier {
   int get shadowSamples => _shadowTotalCount;
   double get shadowAgreementRate =>
       _shadowTotalCount == 0 ? 0.0 : _shadowAgreeCount / _shadowTotalCount;
+
+  // On-phone CSV session recorder (dependency-free).
+  static const String _csvHeader =
+      'timestamp_iso,manual_annotation,fsm_state,motion_score,micro_score,'
+      'occupancy_score,stability_score,packet_rate_hz,rssi_avg,'
+      'baseline_ready,calibration_pct,ml_state,ml_confidence,states_agree,'
+      'breathing_bpm,doppler_breath_power,doppler_micro_power,'
+      'doppler_macro_power,phase_var';
+  final List<String> _csvRows = <String>[];
+  bool _csvRecording = false;
+  bool get csvRecording => _csvRecording;
+  int get csvRowCount => _csvRows.length;
 
   final List<AmplitudeFrame> _amplitudeHistory = [];
   List<AmplitudeFrame> get amplitudeHistory =>
@@ -407,6 +420,32 @@ class RadarController extends ChangeNotifier {
     if (_scoreHistory.length > 90) {
       _scoreHistory.removeAt(0);
     }
+    if (_csvRecording) {
+      final sh = _shadow;
+      final ann = (_info?.manualAnnotation ?? 'none').replaceAll(',', '_');
+      final row = [
+        DateTime.now().toIso8601String(),
+        ann,
+        packet.presenceState.name,
+        packet.motionScore.toStringAsFixed(4),
+        packet.microScore.toStringAsFixed(4),
+        packet.occupancyScore.toStringAsFixed(4),
+        packet.stabilityScore.toStringAsFixed(4),
+        packet.packetRateHz.toStringAsFixed(2),
+        packet.rssiAvg.toStringAsFixed(2),
+        packet.baselineReady ? '1' : '0',
+        '${packet.calibrationPercent}',
+        sh == null ? '' : sh.mlState.name,
+        sh == null ? '' : sh.mlConfidence.toStringAsFixed(4),
+        sh == null ? '' : (sh.statesAgree ? '1' : '0'),
+        sh == null ? '' : sh.breathingBpm.toStringAsFixed(2),
+        sh == null ? '' : sh.dopplerBreathPower.toStringAsFixed(6),
+        sh == null ? '' : sh.dopplerMicroPower.toStringAsFixed(6),
+        sh == null ? '' : sh.dopplerMacroPower.toStringAsFixed(6),
+        sh == null ? '' : sh.phaseVar.toStringAsFixed(5),
+      ].join(',');
+      _csvRows.add(row);
+    }
     notifyListeners();
   }
 
@@ -573,6 +612,60 @@ class RadarController extends ChangeNotifier {
     if (cleanSsid.isEmpty) return;
     await _sendCommand(RadarCommands.wifiCreds(cleanSsid, password));
     await _refreshInfo(silent: true);
+  }
+
+  Future<void> setWifiRole(WifiRole role) async {
+    await _sendCommand(RadarCommands.wifiRole(role));
+  }
+
+  void startCsvRecording() {
+    _csvRecording = true;
+    notifyListeners();
+  }
+
+  void stopCsvRecording() {
+    _csvRecording = false;
+    notifyListeners();
+  }
+
+  void clearCsvRecording() {
+    _csvRecording = false;
+    _csvRows.clear();
+    notifyListeners();
+  }
+
+  String exportCsvText() {
+    final buf = StringBuffer()..writeln(_csvHeader);
+    for (final row in _csvRows) {
+      buf.writeln(row);
+    }
+    return buf.toString();
+  }
+
+  Future<String?> saveCsvToDevice() async {
+    if (_csvRows.isEmpty) return null;
+    final stamp = DateTime.now()
+        .toIso8601String()
+        .replaceAll(':', '-')
+        .split('.')
+        .first;
+    final fileName = 'vaka_session_$stamp.csv';
+    final content = exportCsvText();
+    final candidates = <Directory>[
+      if (!kIsWeb && Platform.isAndroid) Directory('/storage/emulated/0/Download'),
+      Directory.systemTemp,
+    ];
+    for (final dir in candidates) {
+      try {
+        if (!await dir.exists()) continue;
+        final file = File('${dir.path}/$fileName');
+        await file.writeAsString(content);
+        return file.path;
+      } catch (_) {
+        // Try next writable directory.
+      }
+    }
+    return null;
   }
 
   Future<void> recalibrate() async {

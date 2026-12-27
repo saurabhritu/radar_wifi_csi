@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import '../models/radar_schema.dart';
 import '../state/radar_controller.dart';
@@ -74,6 +75,55 @@ class _DeviceScreenState extends State<DeviceScreen> {
           ),
         );
     }
+  }
+
+  Future<void> _switchRole(WifiRole role) async {
+    await widget.controller.setWifiRole(role);
+    if (mounted) {
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(
+          SnackBar(
+            content: Text(
+              'Role set to ${role.label}. Radar is rebooting (~1 s)…',
+            ),
+            duration: const Duration(seconds: 3),
+          ),
+        );
+    }
+  }
+
+  Future<void> _saveCsv() async {
+    final path = await widget.controller.saveCsvToDevice();
+    if (!mounted) return;
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(
+        SnackBar(
+          content: Text(
+            path == null
+                ? 'Could not write CSV file; use Copy CSV instead.'
+                : 'Saved CSV -> $path',
+          ),
+          duration: const Duration(seconds: 4),
+        ),
+      );
+  }
+
+  Future<void> _copyCsv() async {
+    final csv = widget.controller.exportCsvText();
+    await Clipboard.setData(ClipboardData(text: csv));
+    if (!mounted) return;
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(
+        SnackBar(
+          content: Text(
+            'Copied ${widget.controller.csvRowCount} CSV rows to clipboard.',
+          ),
+          duration: const Duration(seconds: 2),
+        ),
+      );
   }
 
   void _syncAnnotation() {
@@ -235,6 +285,140 @@ class _DeviceScreenState extends State<DeviceScreen> {
               ),
               const SizedBox(height: 14),
               _ReadinessCard(controller: controller),
+              const SizedBox(height: 14),
+              VakaCard(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: <Widget>[
+                    Row(
+                      children: <Widget>[
+                        Expanded(
+                          child: Text(
+                            'Device role',
+                            style: Theme.of(context).textTheme.titleLarge,
+                          ),
+                        ),
+                        VakaTag(
+                          label: info?.wifiRole == WifiRole.dedicatedAp
+                              ? 'DEDICATED AP'
+                              : 'SENSOR STA',
+                          foreground: VakaPalette.fjord,
+                          background: VakaPalette.fjordWash,
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 6),
+                    Text(
+                      'Switch this ESP32 between sensing node and dedicated '
+                      '50 Hz AP illuminator (saved in NVS; reboots automatically).',
+                      style: Theme.of(context).textTheme.bodySmall,
+                    ),
+                    const SizedBox(height: 12),
+                    Row(
+                      children: <Widget>[
+                        Expanded(
+                          child: OutlinedButton(
+                            onPressed: controller.isConnected &&
+                                    info?.wifiRole != WifiRole.sensorSta
+                                ? () => _switchRole(WifiRole.sensorSta)
+                                : null,
+                            child: const Text('Sensor STA'),
+                          ),
+                        ),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: OutlinedButton(
+                            onPressed: controller.isConnected &&
+                                    info?.wifiRole != WifiRole.dedicatedAp
+                                ? () => _switchRole(WifiRole.dedicatedAp)
+                                : null,
+                            child: const Text('Dedicated AP'),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 14),
+              VakaCard(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: <Widget>[
+                    Row(
+                      children: <Widget>[
+                        Expanded(
+                          child: Text(
+                            'CSV session logger',
+                            style: Theme.of(context).textTheme.titleLarge,
+                          ),
+                        ),
+                        VakaTag(
+                          label: controller.csvRecording
+                              ? 'RECORDING · ${controller.csvRowCount}'
+                              : '${controller.csvRowCount} ROWS',
+                          foreground: controller.csvRecording
+                              ? VakaPalette.falu
+                              : VakaPalette.inkSoft,
+                          background: controller.csvRecording
+                              ? VakaPalette.faluWash
+                              : VakaPalette.paperMuted,
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 6),
+                    Text(
+                      'Logs 10 Hz FSM scores, manual annotation, and shadow '
+                      'Doppler/ML output on-phone (zero extra BLE traffic). '
+                      'Use USB serial for raw IQ vectors.',
+                      style: Theme.of(context).textTheme.bodySmall,
+                    ),
+                    const SizedBox(height: 12),
+                    Row(
+                      children: <Widget>[
+                        Expanded(
+                          child: VakaPrimaryButton(
+                            label: controller.csvRecording ? 'Stop' : 'Record',
+                            icon: controller.csvRecording
+                                ? Icons.stop_rounded
+                                : Icons.fiber_manual_record_rounded,
+                            onPressed: controller.csvRecording
+                                ? controller.stopCsvRecording
+                                : controller.startCsvRecording,
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 10),
+                    Row(
+                      children: <Widget>[
+                        Expanded(
+                          child: OutlinedButton(
+                            onPressed:
+                                controller.csvRowCount > 0 ? _saveCsv : null,
+                            child: const Text('Save CSV'),
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: OutlinedButton(
+                            onPressed:
+                                controller.csvRowCount > 0 ? _copyCsv : null,
+                            child: const Text('Copy CSV'),
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        TextButton(
+                          onPressed: controller.csvRowCount > 0
+                              ? controller.clearCsvRecording
+                              : null,
+                          child: const Text('Clear'),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
               const SizedBox(height: 14),
               if (info?.wifiRole != WifiRole.dedicatedAp) ...<Widget>[
                 VakaCard(

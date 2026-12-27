@@ -216,6 +216,11 @@ void csi_engine_set_notch(float freq_hz);
  */
 esp_err_t csi_engine_set_wifi_credentials(const char *ssid, const char *password);
 
+/**
+ * @brief Persist Wi-Fi role (SENSOR_STA / DEDICATED_AP) to NVS. Caller reboots.
+ */
+esp_err_t csi_engine_set_wifi_role(csi_wifi_role_t role);
+
 void csi_engine_guided_setup_start(void);
 void csi_engine_guided_setup_advance(void);
 void csi_engine_guided_setup_cancel(void);

@@ -29,6 +29,7 @@
 #include "esp_gatts_api.h"
 #include "esp_log.h"
 #include "esp_mac.h"
+#include "esp_system.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -89,6 +90,7 @@ enum {
     CMD_SET_NOTCH_HZ = 0x0B,
     CMD_SET_MOTION_THRESHOLD = 0x0C,
     CMD_SET_WIFI_CREDS = 0x0D,
+    CMD_SET_WIFI_ROLE = 0x0E,
 };
 
 /* Config flags. */
@@ -705,6 +707,28 @@ static void apply_config_write(const uint8_t *data, uint16_t len)
     ESP_LOGI(TAG, "Config updated via BLE");
 }
 
+static void restart_timer_cb(void *arg)
+{
+    (void)arg;
+    esp_restart();
+}
+
+static void schedule_reboot_ms(uint32_t delay_ms)
+{
+    static esp_timer_handle_t s_reboot_timer = NULL;
+    if (s_reboot_timer == NULL) {
+        const esp_timer_create_args_t args = {
+            .callback = restart_timer_cb,
+            .name = "ble_reboot",
+        };
+        if (esp_timer_create(&args, &s_reboot_timer) != ESP_OK) {
+            return;
+        }
+    }
+    (void)esp_timer_stop(s_reboot_timer);
+    (void)esp_timer_start_once(s_reboot_timer, (uint64_t)delay_ms * 1000ULL);
+}
+
 static esp_gatt_status_t apply_command(const uint8_t *data, uint16_t len)
 {
     uint8_t opcode;
@@ -807,6 +831,19 @@ static esp_gatt_status_t apply_command(const uint8_t *data, uint16_t len)
         if (csi_engine_set_wifi_credentials(ssid, pass) != ESP_OK) {
             return ESP_GATT_INTERNAL_ERROR;
         }
+        break;
+    }
+    case CMD_SET_WIFI_ROLE: {
+        csi_wifi_role_t role;
+
+        if (len < 2U || data[1] > (uint8_t)CSI_WIFI_ROLE_DEDICATED_AP) {
+            return ESP_GATT_INVALID_ATTR_LEN;
+        }
+        role = (csi_wifi_role_t)data[1];
+        if (csi_engine_set_wifi_role(role) != ESP_OK) {
+            return ESP_GATT_INTERNAL_ERROR;
+        }
+        schedule_reboot_ms(600U);
         break;
     }
     default:

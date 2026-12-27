@@ -329,7 +329,7 @@ class RadarController extends ChangeNotifier {
     try {
       final socket = await WebSocket.connect(
         url,
-      ).timeout(const Duration(seconds: 6));
+      ).timeout(const Duration(seconds: 12));
       if (_disposed) {
         await socket.close();
         return;

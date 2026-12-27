@@ -2039,6 +2039,7 @@ esp_err_t csi_engine_init(const csi_config_t *cfg)
         ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
         ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifi_cfg));
         ESP_ERROR_CHECK(esp_wifi_start());
+        ESP_ERROR_CHECK_WITHOUT_ABORT(esp_wifi_set_ps(WIFI_PS_NONE));
 
         ESP_ERROR_CHECK(esp_wifi_get_mac(WIFI_IF_STA, mac));
         memcpy(s_null_frame + 10, mac, sizeof(mac));

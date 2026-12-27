@@ -6,7 +6,6 @@
 
 #define CSI_RING_DEPTH             100U
 #define CSI_MAX_SUBCARRIERS        128U
-#define CSI_WS_MAX_SUBCARRIERS      64U
 #define CSI_MANUAL_ANNOTATION_MAX   24U
 #define CSI_SAMPLE_RATE_HZ          50.0f
 #define CSI_WARMUP_FRAMES           10U
@@ -17,9 +16,10 @@
 #define CSI_GUIDED_SETTLE_FRAMES   120U
 
 typedef enum {
-    CSI_PRESENCE_NO_PRESENCE = 0,
-    CSI_PRESENCE_STATIC      = 1,
-    CSI_PRESENCE_MOTION      = 2,
+    CSI_PRESENCE_NO_PRESENCE = 0, /**< Empty scene                           */
+    CSI_PRESENCE_PRESENCE    = 1, /**< Human presence, mostly static          */
+    CSI_PRESENCE_MICRO_MOTION = 2,/**< Small local motion (typing, gesture)   */
+    CSI_PRESENCE_MOTION      = 3, /**< Macro motion (walking, large gesture)  */
 } csi_presence_state_t;
 
 typedef enum {
@@ -32,13 +32,16 @@ typedef enum {
     CSI_SETUP_EMPTY_ROOM = 1,
     CSI_SETUP_WALK_TEST = 2,
     CSI_SETUP_STILL_TEST = 3,
-    CSI_SETUP_CLEAR_TEST = 4,
-    CSI_SETUP_COMPLETE = 5,
+    CSI_SETUP_MICRO_TEST = 4,
+    CSI_SETUP_CLEAR_TEST = 5,
+    CSI_SETUP_COMPLETE = 6,
 } csi_setup_stage_t;
 
 typedef struct {
     float motion_enter;
     float motion_clear;
+    float micro_enter;
+    float micro_clear;
     float presence_enter;
     float presence_clear;
 } csi_detection_profile_t;
@@ -46,14 +49,16 @@ typedef struct {
 /**
  * @brief Snapshot of the latest CSI processing results.
  *
- * Populated by the CSI engine; read by the HTTP/WebSocket layer.
- * Simplified for v1: 3-state detection using location-agnostic
- * relative features (frame-normalized, self-calibrating).
+ * Populated by the CSI engine; read by the BLE GATT service.
+ * Four-state taxonomy over relative, location-agnostic features:
+ *   empty -> presence -> micro-motion -> macro-motion.
+ * All scores are normalized against the self-calibrated empty-room floor.
  */
 typedef struct {
-    csi_presence_state_t presence_state;   /**< 3-state radar output               */
+    csi_presence_state_t presence_state;   /**< 4-state radar output               */
     float                occupancy_score;  /**< Empty-room deviation score         */
     float                motion_score;     /**< Macro-motion score                 */
+    float                micro_motion_score; /**< Micro-motion score               */
     float                stability_score;  /**< High when presence is mostly static*/
     uint8_t              num_subcarriers;  /**< Number of active subcarriers       */
     uint8_t              valid_subcarriers;/**< Stable subcarriers used in scoring */
@@ -70,13 +75,21 @@ typedef struct {
     float                occupancy_energy; /**< Raw empty-room deviation energy    */
     float                motion_avg_energy;/**< Raw short-window motion energy     */
     float                motion_energy;    /**< Raw peak-weighted motion energy    */
+    float                micro_motion_energy; /**< Raw micro-motion band energy    */
     float                occupancy_ref;    /**< Normalization reference for occ    */
     float                motion_ref;       /**< Normalization reference for motion */
+    float                micro_motion_ref; /**< Normalization reference for micro  */
     float                motion_enter_threshold; /**< Motion state entry threshold */
     float                motion_clear_threshold; /**< Motion state clear threshold */
+    float                micro_enter_threshold; /**< Micro-motion entry threshold   */
+    float                micro_clear_threshold; /**< Micro-motion clear threshold   */
     float                presence_enter_threshold; /**< Presence entry threshold   */
     float                presence_clear_threshold; /**< Presence clear threshold   */
+    uint8_t              motion_confirm_frames; /**< Configured macro confirm frames */
+    uint8_t              micro_confirm_frames;  /**< Configured micro confirm frames */
+    uint8_t              clear_confirm_frames;  /**< Configured clear confirm frames */
     uint8_t              macro_frames;     /**< Consecutive macro-motion frames    */
+    uint8_t              micro_frames;     /**< Consecutive micro-motion frames    */
     uint8_t              static_frames;    /**< Consecutive static-presence frames */
     uint8_t              clear_frames;     /**< Consecutive clear frames           */
     uint8_t              presence_hold_frames; /**< Hold counter before clearing   */
@@ -108,16 +121,19 @@ typedef struct {
     float                guided_walk_motion_mean; /**< Walk-test mean motion score  */
     float                guided_still_occupancy_mean; /**< Still occupancy mean     */
     float                guided_still_motion_mean; /**< Still motion mean           */
+    float                guided_micro_score_mean; /**< Micro-motion test mean         */
     float                guided_clear_occupancy_mean; /**< Clear occupancy mean     */
     float                guided_clear_motion_mean; /**< Clear motion mean          */
     float                guided_suggested_motion_threshold; /**< Suggested macro threshold */
     float                guided_suggested_presence_enter; /**< Suggested static threshold */
+    float                guided_suggested_micro_enter; /**< Suggested micro threshold  */
     bool                 guided_profile_applied; /**< True once suggestions applied */
     bool                 guided_sampling; /**< True while stage metrics collect   */
     uint16_t             guided_settle_frames_remaining; /**< Transition ignore frames */
     float                guided_motion_contrast; /**< Walk peak above empty motion */
     float                guided_static_contrast; /**< Still occupancy above clear */
-    char                 guided_profile_mode[16]; /**< balanced/motion_only/rejected */
+    float                guided_micro_contrast; /**< Micro test above empty micro */
+    char                 guided_profile_mode[16]; /**< balanced/presence_only/motion_only/rejected */
     char                 guided_result[16]; /**< incomplete/weak/fair/good/strong   */
     char                 manual_annotation[CSI_MANUAL_ANNOTATION_MAX]; /**< UI tag */
     char                 remote_addr[20];  /**< IPv4 assigned to the ESP32 station */
@@ -131,6 +147,7 @@ typedef struct {
     const char *password;           /**< AP password                           */
     float       motion_threshold;   /**< Macro-motion detection threshold      */
     uint8_t     motion_confirm_frames; /**< Consecutive motion frames          */
+    uint8_t     micro_confirm_frames;  /**< Consecutive micro-motion frames    */
     uint8_t     clear_confirm_frames;  /**< Consecutive empty-room frames      */
     bool        raw_logging_enabled;/**< Emit CSI_DATA lines over serial      */
     csi_wifi_role_t wifi_role;      /**< Sensor STA or dedicated AP mode      */
@@ -161,6 +178,9 @@ void csi_engine_get_status(csi_status_t *out);
 void csi_engine_recalibrate(void);
 void csi_engine_set_force_calibration(bool enabled);
 void csi_engine_set_manual_annotation(const char *annotation);
+void csi_engine_set_confirm_frames(uint8_t motion_frames,
+                                    uint8_t micro_frames,
+                                    uint8_t clear_frames);
 
 /**
  * @brief Update the macro-motion threshold at runtime.

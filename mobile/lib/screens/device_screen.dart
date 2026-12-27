@@ -1,0 +1,452 @@
+import 'package:flutter/material.dart';
+
+import '../models/radar_schema.dart';
+import '../state/radar_controller.dart';
+import '../theme/vaka_theme.dart';
+import '../widgets/vaka_glyphs.dart';
+import '../widgets/vaka_ui.dart';
+
+class DeviceScreen extends StatefulWidget {
+  const DeviceScreen({super.key, required this.controller});
+
+  final RadarController controller;
+
+  @override
+  State<DeviceScreen> createState() => _DeviceScreenState();
+}
+
+class _DeviceScreenState extends State<DeviceScreen> {
+  late final TextEditingController _annotationController;
+  late final FocusNode _annotationFocus;
+  String _lastAnnotation = '';
+
+  @override
+  void initState() {
+    super.initState();
+    _annotationController = TextEditingController();
+    _annotationFocus = FocusNode();
+    _lastAnnotation = widget.controller.info?.manualAnnotation ?? '';
+    _annotationController.text = _lastAnnotation;
+    widget.controller.addListener(_syncAnnotation);
+  }
+
+  @override
+  void dispose() {
+    widget.controller.removeListener(_syncAnnotation);
+    _annotationController.dispose();
+    _annotationFocus.dispose();
+    super.dispose();
+  }
+
+  void _syncAnnotation() {
+    final latest = widget.controller.info?.manualAnnotation ?? '';
+    if (latest == _lastAnnotation) return;
+    _lastAnnotation = latest;
+    if (!_annotationFocus.hasFocus && _annotationController.text != latest) {
+      _annotationController.text = latest;
+    }
+  }
+
+  Future<void> _saveAnnotation() async {
+    final value = _annotationController.text.trim();
+    _annotationFocus.unfocus();
+    await widget.controller.setAnnotation(value);
+    if (mounted) {
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(
+          SnackBar(
+            content: Text(
+              value.isEmpty ? 'Annotation cleared' : 'Annotation saved: $value',
+            ),
+            duration: const Duration(seconds: 2),
+          ),
+        );
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final controller = widget.controller;
+    final info = controller.info;
+    final telemetry = controller.telemetry;
+    final id = controller.connectedId ?? '';
+    final shortId = id.length > 8 ? id.substring(id.length - 8) : id;
+
+    return SingleChildScrollView(
+      padding: const EdgeInsets.fromLTRB(20, 6, 20, 28),
+      child: Center(
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 640),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: <Widget>[
+              Text('Device', style: Theme.of(context).textTheme.headlineMedium),
+              const SizedBox(height: 6),
+              Text(
+                'Connection, placement readiness and the identity broadcast '
+                'by the radar.',
+                style: Theme.of(context).textTheme.bodyMedium,
+              ),
+              const SizedBox(height: 20),
+              VakaCard(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: <Widget>[
+                    Row(
+                      children: <Widget>[
+                        Container(
+                          width: 46,
+                          height: 46,
+                          decoration: const BoxDecoration(
+                            color: VakaPalette.fjordWash,
+                            shape: BoxShape.circle,
+                          ),
+                          alignment: Alignment.center,
+                          child: const VakaMark(size: 28),
+                        ),
+                        const SizedBox(width: 14),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: <Widget>[
+                              Text(
+                                info?.deviceName.isNotEmpty == true
+                                    ? info!.deviceName
+                                    : controller.connectedName,
+                                style: Theme.of(context).textTheme.titleLarge,
+                              ),
+                              const SizedBox(height: 3),
+                              Text(
+                                'BLE · MTU ${controller.negotiatedMtu} · ID $shortId',
+                                style: VakaType.mono(
+                                  size: 11,
+                                  color: VakaPalette.inkFaint,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                        const VakaTag(
+                          label: 'CONNECTED',
+                          foreground: VakaPalette.pine,
+                          background: VakaPalette.pineWash,
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 18),
+                    const Hairline(),
+                    const SizedBox(height: 16),
+                    Row(
+                      children: <Widget>[
+                        Expanded(
+                          child: MetricTile(
+                            label: 'Firmware',
+                            value: info?.firmwareVersion.isNotEmpty == true
+                                ? info!.firmwareVersion
+                                : '—',
+                          ),
+                        ),
+                        Expanded(
+                          child: MetricTile(
+                            label: 'Role',
+                            value: info == null
+                                ? '—'
+                                : info.wifiRole == WifiRole.dedicatedAp
+                                ? 'Dedicated AP'
+                                : 'Sensor STA',
+                          ),
+                        ),
+                        Expanded(
+                          child: MetricTile(
+                            label: 'Wi-Fi',
+                            value:
+                                (info?.wifiConnected ??
+                                    telemetry?.wifiConnected ??
+                                    false)
+                                ? 'Online'
+                                : 'Waiting',
+                            color:
+                                (info?.wifiConnected ??
+                                    telemetry?.wifiConnected ??
+                                    false)
+                                ? VakaPalette.pine
+                                : VakaPalette.wheat,
+                          ),
+                        ),
+                      ],
+                    ),
+                    if (info != null && info.remoteAddr.isNotEmpty) ...<Widget>[
+                      const SizedBox(height: 14),
+                      Row(
+                        children: <Widget>[
+                          const MicroLabel('Station address'),
+                          const Spacer(),
+                          Text(
+                            info.remoteAddr,
+                            style: VakaType.mono(
+                              size: 12,
+                              color: VakaPalette.inkSoft,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+              const SizedBox(height: 14),
+              _ReadinessCard(controller: controller),
+              const SizedBox(height: 14),
+              VakaCard(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: <Widget>[
+                    Row(
+                      children: <Widget>[
+                        Expanded(
+                          child: Text(
+                            'Guided profile',
+                            style: Theme.of(context).textTheme.titleLarge,
+                          ),
+                        ),
+                        VakaTag(
+                          label: _prettyToken(
+                            info?.guidedProfileMode ?? 'incomplete',
+                          ),
+                          foreground: VakaPalette.fjord,
+                          background: VakaPalette.fjordWash,
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 12),
+                    Row(
+                      children: <Widget>[
+                        Expanded(
+                          child: MetricTile(
+                            label: 'Profile mode',
+                            value: _prettyToken(
+                              info?.guidedProfileMode ?? 'incomplete',
+                            ),
+                          ),
+                        ),
+                        Expanded(
+                          child: MetricTile(
+                            label: 'Result',
+                            value: _prettyToken(
+                              info?.guidedResult ?? 'incomplete',
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 10),
+                    Text(
+                      'The profile records how the radar was tuned in this '
+                      'room. Run Guided setup to refresh it.',
+                      style: Theme.of(context).textTheme.bodySmall,
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 14),
+              VakaCard(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: <Widget>[
+                    Text(
+                      'Annotation',
+                      style: Theme.of(context).textTheme.titleLarge,
+                    ),
+                    const SizedBox(height: 4),
+                    Text(
+                      'Tag this placement or session. The label is stored on '
+                      'the radar and included with serial debug output.',
+                      style: Theme.of(context).textTheme.bodySmall,
+                    ),
+                    const SizedBox(height: 14),
+                    TextField(
+                      controller: _annotationController,
+                      focusNode: _annotationFocus,
+                      maxLength: 23,
+                      textInputAction: TextInputAction.done,
+                      onSubmitted: (_) => _saveAnnotation(),
+                      decoration: const InputDecoration(
+                        hintText: 'e.g. hallway_south',
+                        counterStyle: TextStyle(
+                          color: VakaPalette.inkFaint,
+                          fontSize: 11,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: 4),
+                    VakaOutlineButton(
+                      label: 'Save annotation',
+                      icon: Icons.label_outline_rounded,
+                      onPressed: _saveAnnotation,
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 14),
+              VakaCard(
+                padding: const EdgeInsets.all(20),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: <Widget>[
+                    Text(
+                      'Session',
+                      style: Theme.of(context).textTheme.titleLarge,
+                    ),
+                    const SizedBox(height: 6),
+                    Text(
+                      'Disconnecting releases the Bluetooth link. The radar '
+                      'keeps sensing and advertises again for the next '
+                      'connection.',
+                      style: Theme.of(context).textTheme.bodySmall,
+                    ),
+                    const SizedBox(height: 16),
+                    VakaOutlineButton(
+                      label: 'Disconnect',
+                      icon: Icons.bluetooth_disabled_rounded,
+                      foreground: VakaPalette.falu,
+                      onPressed: controller.disconnect,
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 22),
+              const Center(
+                child: MicroLabel(
+                  'Vaka 1.0.0 · BLE GATT protocol v2',
+                  color: VakaPalette.inkFaint,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _ReadinessCard extends StatelessWidget {
+  const _ReadinessCard({required this.controller});
+
+  final RadarController controller;
+
+  @override
+  Widget build(BuildContext context) {
+    final telemetry = controller.telemetry;
+    final info = controller.info;
+    final score = telemetry?.setupQualityScore ?? 0;
+    final ready = telemetry?.deploymentReady ?? false;
+    final quality = info?.setupQuality ?? '';
+    final reason = info?.setupReason ?? '';
+    final step = info?.setupStep ?? '';
+    return VakaCard(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          Row(
+            children: <Widget>[
+              Expanded(
+                child: Text(
+                  'Placement readiness',
+                  style: Theme.of(context).textTheme.titleLarge,
+                ),
+              ),
+              VakaTag(
+                label: ready ? 'READY TO DEPLOY' : 'NOT READY',
+                foreground: ready ? VakaPalette.pine : VakaPalette.wheat,
+                background: ready
+                    ? VakaPalette.pineWash
+                    : VakaPalette.wheatWash,
+              ),
+            ],
+          ),
+          const SizedBox(height: 14),
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.end,
+            children: <Widget>[
+              Text(
+                '$score',
+                style: VakaType.mono(
+                  size: 32,
+                  weight: FontWeight.w500,
+                  color: ready ? VakaPalette.pine : VakaPalette.ink,
+                ),
+              ),
+              const SizedBox(width: 6),
+              Padding(
+                padding: const EdgeInsets.only(bottom: 5),
+                child: Text(
+                  '/ 100',
+                  style: VakaType.mono(size: 12, color: VakaPalette.inkFaint),
+                ),
+              ),
+              const Spacer(),
+              if (quality.isNotEmpty)
+                Padding(
+                  padding: const EdgeInsets.only(bottom: 5),
+                  child: Text(
+                    _prettyToken(quality),
+                    style: Theme.of(context).textTheme.titleSmall,
+                  ),
+                ),
+            ],
+          ),
+          const SizedBox(height: 10),
+          ClipRRect(
+            borderRadius: BorderRadius.circular(4),
+            child: LinearProgressIndicator(
+              value: score.clamp(0, 100) / 100.0,
+              minHeight: 4,
+              color: ready ? VakaPalette.pine : VakaPalette.fjord,
+              backgroundColor: VakaPalette.hairline,
+            ),
+          ),
+          if (reason.isNotEmpty) ...<Widget>[
+            const SizedBox(height: 14),
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: <Widget>[
+                const SizedBox(width: 84, child: MicroLabel('Limiter')),
+                Expanded(
+                  child: Text(
+                    _prettyToken(reason),
+                    style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                      color: VakaPalette.ink,
+                      fontWeight: FontWeight.w500,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ],
+          if (step.isNotEmpty) ...<Widget>[
+            const SizedBox(height: 10),
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: <Widget>[
+                const SizedBox(width: 84, child: MicroLabel('Next step')),
+                Expanded(
+                  child: Text(
+                    step,
+                    style: Theme.of(context).textTheme.bodySmall,
+                  ),
+                ),
+              ],
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+}
+
+String _prettyToken(String raw) {
+  final cleaned = raw.replaceAll('_', ' ').trim();
+  if (cleaned.isEmpty) return '—';
+  return cleaned[0].toUpperCase() + cleaned.substring(1);
+}

@@ -1,0 +1,546 @@
+import 'dart:async';
+
+import 'package:flutter/foundation.dart';
+import 'package:flutter_reactive_ble/flutter_reactive_ble.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+import '../models/radar_schema.dart';
+import '../services/radar_ble_service.dart';
+
+class ScoreSample {
+  const ScoreSample({
+    required this.motion,
+    required this.micro,
+    required this.occupancy,
+    required this.stability,
+  });
+
+  final double motion;
+  final double micro;
+  final double occupancy;
+  final double stability;
+}
+
+enum ConnectionPhase { idle, scanning, connecting, connected }
+
+class RadarController extends ChangeNotifier {
+  RadarController({RadarBleService? service})
+    : _service = service ?? RadarBleService() {
+    _loadRememberedDevice();
+  }
+
+  final RadarBleService _service;
+
+  ConnectionPhase _phase = ConnectionPhase.idle;
+  ConnectionPhase get phase => _phase;
+
+  final Map<String, DiscoveredRadar> _devicesById = {};
+  List<DiscoveredRadar> get devices {
+    final list = _devicesById.values.toList();
+    list.sort((a, b) => b.rssi.compareTo(a.rssi));
+    return list;
+  }
+
+  bool get isScanning => _phase == ConnectionPhase.scanning;
+  bool get isConnecting => _phase == ConnectionPhase.connecting;
+  bool get isConnected => _phase == ConnectionPhase.connected;
+
+  String? _connectedId;
+  String? get connectedId => _connectedId;
+  String? _connectedName;
+  String get connectedName => _connectedName ?? 'CSI-Radar';
+
+  String? _lastDeviceId;
+  String? _lastDeviceName;
+  String? get lastDeviceId => _lastDeviceId;
+  String? get lastDeviceName => _lastDeviceName;
+
+  String? _errorMessage;
+  String? get errorMessage => _errorMessage;
+  bool _permissionDenied = false;
+  bool get permissionDenied => _permissionDenied;
+
+  TelemetryPacket? _telemetry;
+  TelemetryPacket? get telemetry => _telemetry;
+  ConfigPacket? _config;
+  ConfigPacket? get config => _config;
+  InfoPacket? _info;
+  InfoPacket? get info => _info;
+  AmplitudeFrame? _amplitude;
+  AmplitudeFrame? get amplitude => _amplitude;
+
+  final List<AmplitudeFrame> _amplitudeHistory = [];
+  List<AmplitudeFrame> get amplitudeHistory =>
+      List.unmodifiable(_amplitudeHistory);
+
+  final List<ScoreSample> _scoreHistory = [];
+  List<ScoreSample> get scoreHistory => List.unmodifiable(_scoreHistory);
+
+  DateTime? _lastTelemetryAt;
+  DateTime? get lastTelemetryAt => _lastTelemetryAt;
+  DateTime? _lastAmplitudeAt;
+  DateTime? get lastAmplitudeAt => _lastAmplitudeAt;
+  int _negotiatedMtu = 23;
+  int get negotiatedMtu => _negotiatedMtu;
+
+  Timer? _pollTimer;
+  Timer? _stalenessTimer;
+  Timer? _scanTimer;
+  Timer? _connectTimer;
+  bool _pollBusy = false;
+  int _pollTick = 0;
+  bool _disposed = false;
+
+  bool get telemetryFresh {
+    final last = _lastTelemetryAt;
+    if (last == null) return false;
+    return DateTime.now().difference(last).inSeconds < 3;
+  }
+
+  bool get amplitudeFresh {
+    final last = _lastAmplitudeAt;
+    if (last == null) return false;
+    return DateTime.now().difference(last).inSeconds < 4;
+  }
+
+  Future<void> _loadRememberedDevice() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      _lastDeviceId = prefs.getString('last_device_id');
+      _lastDeviceName = prefs.getString('last_device_name');
+      if (!_disposed) notifyListeners();
+    } catch (_) {
+      // Preferences are a convenience only.
+    }
+  }
+
+  Future<void> _rememberDevice(String id, String name) async {
+    _lastDeviceId = id;
+    _lastDeviceName = name;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString('last_device_id', id);
+      await prefs.setString('last_device_name', name);
+    } catch (_) {
+      // Ignore storage failures.
+    }
+  }
+
+  void clearError() {
+    if (_errorMessage == null) return;
+    _errorMessage = null;
+    notifyListeners();
+  }
+
+  Future<void> startScan() async {
+    if (isConnected || isConnecting) return;
+    _errorMessage = null;
+    _permissionDenied = false;
+    final granted = await _service.ensurePermissions();
+    if (_disposed) return;
+    if (!granted) {
+      _permissionDenied = true;
+      _errorMessage =
+          'Bluetooth permission is required to find your radar. Enable it in system settings.';
+      _phase = ConnectionPhase.idle;
+      notifyListeners();
+      return;
+    }
+    _devicesById.clear();
+    _phase = ConnectionPhase.scanning;
+    notifyListeners();
+    _scanTimer?.cancel();
+    _scanTimer = Timer(const Duration(seconds: 14), () {
+      if (!_disposed && _phase == ConnectionPhase.scanning) {
+        stopScan();
+      }
+    });
+    _service.startScan(
+      onDevice: (device) {
+        final existing = _devicesById[device.id];
+        if (existing == null ||
+            existing.rssi != device.rssi ||
+            existing.name != device.name) {
+          _devicesById[device.id] = device;
+          notifyListeners();
+        }
+      },
+      onError: (error) {
+        _errorMessage = 'Scan failed: $error';
+        notifyListeners();
+      },
+    );
+  }
+
+  void stopScan() {
+    _scanTimer?.cancel();
+    _scanTimer = null;
+    _service.stopScan();
+    if (_phase == ConnectionPhase.scanning) {
+      _phase = ConnectionPhase.idle;
+      notifyListeners();
+    }
+  }
+
+  Future<void> connectTo(DiscoveredRadar device) async {
+    if (isConnected || isConnecting) return;
+    stopScan();
+    _errorMessage = null;
+    _phase = ConnectionPhase.connecting;
+    _connectedName = device.name;
+    notifyListeners();
+    _connectTimer?.cancel();
+    _connectTimer = Timer(const Duration(seconds: 14), () {
+      if (_disposed || _phase != ConnectionPhase.connecting) return;
+      _service.disconnect();
+      _phase = ConnectionPhase.idle;
+      _connectedId = null;
+      _errorMessage =
+          'Could not reach ${device.name}. Move closer and try again.';
+      notifyListeners();
+    });
+
+    _service.connect(
+      deviceId: device.id,
+      onState: (state) {
+        if (_disposed) return;
+        if (state == DeviceConnectionState.disconnected &&
+            (_phase == ConnectionPhase.connected ||
+                _phase == ConnectionPhase.connecting)) {
+          _handleDisconnected(
+            wasConnected: _phase == ConnectionPhase.connected,
+          );
+        }
+      },
+      onReady: (mtu) async {
+        if (_disposed) return;
+        _connectTimer?.cancel();
+        _connectTimer = null;
+        _connectedId = device.id;
+        _connectedName = device.name;
+        _negotiatedMtu = mtu;
+        _phase = ConnectionPhase.connected;
+        _telemetry = null;
+        _config = null;
+        _info = null;
+        _amplitude = null;
+        _amplitudeHistory.clear();
+        _scoreHistory.clear();
+        _lastTelemetryAt = null;
+        _lastAmplitudeAt = null;
+        _startTimers();
+        notifyListeners();
+        await _rememberDevice(device.id, device.name);
+        await Future.wait([
+          _refreshConfig(silent: true),
+          _refreshInfo(silent: true),
+        ]);
+      },
+      onTelemetry: _handleTelemetry,
+      onAmplitude: _handleAmplitude,
+      onError: (error) {
+        if (_disposed) return;
+        _connectTimer?.cancel();
+        _connectTimer = null;
+        if (_phase == ConnectionPhase.connecting) {
+          _service.disconnect();
+          _phase = ConnectionPhase.idle;
+          _connectedId = null;
+          _errorMessage = 'Could not connect: $error';
+        } else {
+          _errorMessage = 'Bluetooth error: $error';
+        }
+        notifyListeners();
+      },
+    );
+  }
+
+  Future<void> reconnectLast() async {
+    final id = _lastDeviceId;
+    if (id == null) return;
+    await connectTo(
+      DiscoveredRadar(id: id, name: _lastDeviceName ?? 'CSI-Radar', rssi: -127),
+    );
+  }
+
+  void _handleDisconnected({required bool wasConnected}) {
+    _connectTimer?.cancel();
+    _connectTimer = null;
+    _pollTimer?.cancel();
+    _stalenessTimer?.cancel();
+    _pollTimer = null;
+    _stalenessTimer = null;
+    _phase = ConnectionPhase.idle;
+    _connectedId = null;
+    _lastTelemetryAt = null;
+    _lastAmplitudeAt = null;
+    _service.disconnect();
+    _errorMessage = wasConnected
+        ? 'Connection to $connectedName was lost.'
+        : 'Could not connect to $connectedName.';
+    notifyListeners();
+  }
+
+  void disconnect() {
+    _connectTimer?.cancel();
+    _connectTimer = null;
+    _pollTimer?.cancel();
+    _stalenessTimer?.cancel();
+    _pollTimer = null;
+    _stalenessTimer = null;
+    _service.disconnect();
+    _phase = ConnectionPhase.idle;
+    _connectedId = null;
+    _telemetry = null;
+    _config = null;
+    _info = null;
+    _amplitude = null;
+    _amplitudeHistory.clear();
+    _scoreHistory.clear();
+    _errorMessage = null;
+    notifyListeners();
+  }
+
+  void _startTimers() {
+    _pollTimer?.cancel();
+    _stalenessTimer?.cancel();
+    _pollTick = 0;
+    _pollTimer = Timer.periodic(const Duration(seconds: 1), (_) {
+      _poll();
+    });
+    _stalenessTimer = Timer.periodic(const Duration(seconds: 1), (_) {
+      if (!_disposed && isConnected) notifyListeners();
+    });
+  }
+
+  Future<void> _poll() async {
+    if (_pollBusy || !isConnected) return;
+    _pollBusy = true;
+    _pollTick++;
+    try {
+      await _refreshInfo(silent: true);
+      if (_pollTick % 5 == 0) {
+        await _refreshConfig(silent: true);
+      }
+      // Notification fallback for links stuck on the default 23-byte MTU:
+      // telemetry and amplitude characteristics remain readable in chunks.
+      if (!telemetryFresh) {
+        try {
+          _handleTelemetry(await _service.readTelemetry());
+        } catch (_) {
+          // Keep waiting for notifications or the next poll.
+        }
+      }
+      if (!amplitudeFresh) {
+        try {
+          _handleAmplitude(await _service.readAmplitudes());
+        } catch (_) {
+          // Keep waiting for notifications or the next poll.
+        }
+      }
+    } catch (_) {
+      // Polling errors are non-fatal; telemetry liveness shows link health.
+    } finally {
+      _pollBusy = false;
+    }
+  }
+
+  void _handleTelemetry(TelemetryPacket packet) {
+    if (_disposed) return;
+    _telemetry = packet;
+    _lastTelemetryAt = DateTime.now();
+    _scoreHistory.add(
+      ScoreSample(
+        motion: packet.motionScore,
+        micro: packet.microScore,
+        occupancy: packet.occupancyScore,
+        stability: packet.stabilityScore,
+      ),
+    );
+    if (_scoreHistory.length > 90) {
+      _scoreHistory.removeAt(0);
+    }
+    notifyListeners();
+  }
+
+  void _handleAmplitude(AmplitudeFrame frame) {
+    if (_disposed) return;
+    _amplitude = frame;
+    _lastAmplitudeAt = DateTime.now();
+    _amplitudeHistory.add(frame);
+    if (_amplitudeHistory.length > 24) {
+      _amplitudeHistory.removeAt(0);
+    }
+    notifyListeners();
+  }
+
+  Future<void> _refreshConfig({bool silent = false}) async {
+    if (!isConnected) return;
+    try {
+      final config = await _service.readConfig();
+      if (_disposed) return;
+      _config = config;
+      notifyListeners();
+    } catch (error) {
+      if (!silent) {
+        _errorMessage = 'Could not read configuration: $error';
+        notifyListeners();
+      }
+    }
+  }
+
+  Future<void> _refreshInfo({bool silent = false}) async {
+    if (!isConnected) return;
+    try {
+      final info = await _service.readInfo();
+      if (_disposed) return;
+      _info = info;
+      notifyListeners();
+    } catch (error) {
+      if (!silent) {
+        _errorMessage = 'Could not read device info: $error';
+        notifyListeners();
+      }
+    }
+  }
+
+  Future<void> refreshAll() async {
+    await Future.wait([_refreshConfig(), _refreshInfo()]);
+  }
+
+  Future<void> writeConfig(ConfigPacket next) async {
+    if (!isConnected) return;
+    _config = next;
+    notifyListeners();
+    try {
+      await _service.writeConfig(next);
+      await _refreshConfig(silent: true);
+    } catch (error) {
+      _errorMessage = 'Could not update settings: $error';
+      notifyListeners();
+      await _refreshConfig(silent: true);
+    }
+  }
+
+  Future<void> _sendCommand(Uint8List command) async {
+    if (!isConnected) return;
+    try {
+      await _service.sendCommand(command);
+    } catch (error) {
+      _errorMessage = 'Command failed: $error';
+      notifyListeners();
+    }
+  }
+
+  Future<void> setDetection(bool enabled) async {
+    final current = _config ?? ConfigPacket.defaults();
+    await writeConfig(current.copyWith(detectionEnabled: enabled));
+  }
+
+  Future<void> setForceCalibration(bool enabled) async {
+    final current = _config ?? ConfigPacket.defaults();
+    await writeConfig(current.copyWith(forceCalibrationEnabled: enabled));
+  }
+
+  Future<void> setRawLogging(bool enabled) async {
+    final current = _config ?? ConfigPacket.defaults();
+    await writeConfig(current.copyWith(rawLoggingEnabled: enabled));
+  }
+
+  Future<void> setMotionThreshold(double threshold) async {
+    final current = _config ?? ConfigPacket.defaults();
+    await writeConfig(
+      current.copyWith(motionThreshold: threshold, motionEnter: threshold),
+    );
+  }
+
+  Future<void> setConfirmFrames({
+    int? motionFrames,
+    int? microFrames,
+    int? clearFrames,
+  }) async {
+    final current = _config ?? ConfigPacket.defaults();
+    await writeConfig(
+      current.copyWith(
+        motionConfirmFrames: motionFrames,
+        microConfirmFrames: microFrames,
+        clearConfirmFrames: clearFrames,
+      ),
+    );
+  }
+
+  Future<void> setNotch(double frequencyHz) async {
+    final current = _config ?? ConfigPacket.defaults();
+    await writeConfig(current.copyWith(notchHz: frequencyHz));
+  }
+
+  Future<void> setProfileThresholds({
+    double? motionEnter,
+    double? motionClear,
+    double? microEnter,
+    double? microClear,
+    double? presenceEnter,
+    double? presenceClear,
+  }) async {
+    final current = _config ?? ConfigPacket.defaults();
+    await writeConfig(
+      current.copyWith(
+        motionEnter: motionEnter,
+        motionClear: motionClear,
+        microEnter: microEnter,
+        microClear: microClear,
+        presenceEnter: presenceEnter,
+        presenceClear: presenceClear,
+      ),
+    );
+  }
+
+  Future<void> setAnnotation(String annotation) async {
+    await _sendCommand(RadarCommands.annotation(annotation));
+    await _refreshInfo(silent: true);
+  }
+
+  Future<void> recalibrate() async {
+    await _sendCommand(RadarCommands.simple(RadarCommands.opRecalibrate));
+    await _refreshInfo(silent: true);
+  }
+
+  Future<void> guidedStart() async {
+    await _sendCommand(RadarCommands.simple(RadarCommands.opGuidedStart));
+    await _refreshInfo(silent: true);
+  }
+
+  Future<void> guidedAdvance() async {
+    await _sendCommand(RadarCommands.simple(RadarCommands.opGuidedAdvance));
+    await _refreshInfo(silent: true);
+  }
+
+  Future<void> guidedCancel() async {
+    await _sendCommand(RadarCommands.simple(RadarCommands.opGuidedCancel));
+    await _refreshInfo(silent: true);
+  }
+
+  Future<void> guidedApply() async {
+    await _sendCommand(RadarCommands.simple(RadarCommands.opGuidedApply));
+    await _refreshInfo(silent: true);
+    await _refreshConfig(silent: true);
+  }
+
+  Future<void> guidedStartSampling() async {
+    await _sendCommand(
+      RadarCommands.simple(RadarCommands.opGuidedStartSampling),
+    );
+    await _refreshInfo(silent: true);
+  }
+
+  @override
+  void dispose() {
+    _disposed = true;
+    _scanTimer?.cancel();
+    _connectTimer?.cancel();
+    _pollTimer?.cancel();
+    _stalenessTimer?.cancel();
+    _service.dispose();
+    super.dispose();
+  }
+}

@@ -1,18 +1,19 @@
 /**
  * @file main.c
- * @brief Wi-Fi CSI Presence Radar — application entry point.
+ * @brief Vaka Wi-Fi CSI human-activity radar — application entry point.
  *
- * ┌─────────────────────────────────────────────────────────────────┐
- * │  CONFIGURE YOUR WI-FI CREDENTIALS BELOW BEFORE FLASHING        │
- * └─────────────────────────────────────────────────────────────────┘
+ * Studies how the Wi-Fi channel state information (CSI) ecosystem responds
+ * to an empty room, static human presence, micro-motion (typing, hand
+ * gestures, breathing-level changes) and macro-motion (walking).
  *
- * After flashing, open a browser at http://<ESP32-IP>/ to view the
- * radar dashboard. The device IP is printed on the serial monitor.
+ * Configure Wi-Fi credentials below before flashing, then start the BLE
+ * GATT service. Connect with the Vaka mobile app for live telemetry,
+ * threshold tuning and the five-stage guided setup.
  */
 
 #include "esp_idf_version.h"
 #include "esp_log.h"
-#include "http_server.h"
+#include "ble_service.h"
 #include "nvs_flash.h"
 #include "wifi_csi.h"
 #include <stdbool.h>
@@ -33,18 +34,19 @@ static const char *TAG = "main";
 #define WIFI_AP_CHANNEL 6
 #define AP_BROADCAST_INTERVAL_MS 20
 
-/* ── Presence radar tuning ───────────────────────────── */
+/* ── Human-activity radar tuning ─────────────────────── */
 #define MOTION_THRESHOLD 1.05f    /* macro-motion score threshold         */
 #define MOTION_CONFIRM_FRAMES 8   /* consecutive hits before motion state */
+#define MICRO_CONFIRM_FRAMES 12   /* consecutive hits before micro state  */
 #define CLEAR_CONFIRM_FRAMES 96   /* consecutive quiet frames before clear */
-#define RAW_LOGGING_ENABLED false /* phase-1 CSI_DATA serial stream       */
+#define RAW_LOGGING_ENABLED false /* CSI_DATA serial stream (research)    */
 
 void app_main(void) {
   ESP_LOGI(TAG, "=== Wi-Fi CSI Presence Radar ===");
   ESP_LOGI(TAG, "ESP-IDF version: %s", esp_get_idf_version());
   ESP_LOGI(TAG, "Configured role: %s", csi_wifi_role_to_string(DEVICE_ROLE));
 
-  /* ── 1. Init NVS (required by Wi-Fi driver) ── */
+  /* ── 1. Init NVS (required by Wi-Fi and Bluetooth) ── */
   esp_err_t ret = nvs_flash_init();
   if (ret == ESP_ERR_NVS_NO_FREE_PAGES ||
       ret == ESP_ERR_NVS_NEW_VERSION_FOUND) {
@@ -53,12 +55,13 @@ void app_main(void) {
     ESP_ERROR_CHECK(nvs_flash_init());
   }
 
-  /* ── 2. Start CSI engine (Wi-Fi STA + CSI capture) ── */
+  /* ── 2. Start CSI engine (Wi-Fi STA/AP + CSI capture) ── */
   const csi_config_t csi_cfg = {
       .ssid = WIFI_SSID,
       .password = WIFI_PASSWORD,
       .motion_threshold = MOTION_THRESHOLD,
       .motion_confirm_frames = MOTION_CONFIRM_FRAMES,
+      .micro_confirm_frames = MICRO_CONFIRM_FRAMES,
       .clear_confirm_frames = CLEAR_CONFIRM_FRAMES,
       .raw_logging_enabled = RAW_LOGGING_ENABLED,
       .wifi_role = DEVICE_ROLE,
@@ -67,8 +70,9 @@ void app_main(void) {
   };
   ESP_ERROR_CHECK(csi_engine_init(&csi_cfg));
 
-  /* ── 3. Start HTTP + WebSocket server ── */
-  ESP_ERROR_CHECK(http_server_start());
+  /* ── 3. Start BLE GATT service (Wi-Fi + BLE coexistence) ── */
+  ESP_ERROR_CHECK(ble_service_start());
 
-  ESP_LOGI(TAG, "System ready. Open http://<device-ip>/ in your browser.");
+  ESP_LOGI(TAG, "System ready. Connect with the Vaka app via BLE (%s).",
+           RADAR_BLE_DEVICE_NAME);
 }

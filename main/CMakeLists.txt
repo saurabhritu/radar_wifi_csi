@@ -2,7 +2,7 @@ idf_component_register(
     SRCS
         "main.c"
         "wifi_csi.c"
-        "http_server.c"
+        "ble_service.c"
     INCLUDE_DIRS
         "."
     REQUIRES
@@ -11,7 +11,8 @@ idf_component_register(
         esp_netif
         esp_event
         esp_timer
-        esp_http_server
+        bt
+        esp_coex
         log
         esp_driver_gpio
 )

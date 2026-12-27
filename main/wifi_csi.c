@@ -1,14 +1,20 @@
 /**
  * @file wifi_csi.c
- * @brief Wi-Fi CSI capture engine with three-state presence radar.
+ * @brief Wi-Fi CSI capture engine with four-state human activity radar.
+ *
+ * We study how the CSI matrix changes when the Wi-Fi ecosystem contains an
+ * empty room, a static human body (presence), small local motion
+ * (micro-motion) or gross movement (motion).
  *
  * Location-agnostic detection using relative feature engineering:
  *   1. Frame-mean-normalized subcarrier amplitudes remove absolute gain.
- *   2. Self-calibrating empty-room references adapt per deployment.
- *   3. Guided setup measures site-specific contrast for threshold tuning.
+ *   2. Fast/slow/very-slow EMA filter banks isolate macro motion from the
+ *      slower micro-motion band and from the quasi-static occupancy shift.
+ *   3. Self-calibrating empty-room references adapt per deployment.
+ *   4. Guided setup measures site-specific contrast for threshold tuning.
  *
- * Three-state FSM output:
- *   no_presence  →  presence_static  →  presence_motion
+ * Four-state FSM output:
+ *   empty -> presence -> micro_motion -> motion  (with hysteresis)
  */
 
 #include <math.h>
@@ -30,7 +36,6 @@
 #include "esp_wifi.h"
 #include "lwip/inet.h"
 #include "lwip/sockets.h"
-#include "http_server.h"
 #include "wifi_csi.h"
 
 /* ───────── tunables ───────── */
@@ -48,15 +53,21 @@
 #define CSI_EMPTY_BASELINE_HOLD_ALPHA  0.0015f
 #define CSI_EMPTY_FLOOR_ALPHA          0.08f
 #define CSI_EMPTY_JITTER_ALPHA         0.10f
+#define CSI_MICRO_FEATURE_ALPHA        0.025f
+#define CSI_MICRO_FLOOR_ALPHA          0.08f
+#define CSI_MICRO_JITTER_ALPHA         0.10f
 #define CSI_MOTION_FLOOR_ALPHA         0.08f
 #define CSI_MOTION_JITTER_ALPHA        0.10f
 #define CSI_SCORE_ALPHA                0.24f
 #define CSI_STABILITY_ALPHA            0.25f
 #define CSI_OCCUPANCY_JITTER_GAIN      2.00f
 #define CSI_MOTION_JITTER_GAIN         1.80f
+#define CSI_MICRO_JITTER_GAIN          2.20f
 #define CSI_MIN_OCCUPANCY_REF          0.30f
 #define CSI_MIN_MOTION_REF             0.20f
+#define CSI_MIN_MICRO_REF              0.06f
 #define CSI_BASELINE_CALIBRATION_FRAMES 80U
+#define CSI_MICRO_CONFIRM_FRAMES        12U
 #define CSI_STATIC_CONFIRM_FRAMES       16U
 #define CSI_PRESENCE_HOLD_FRAMES       220U
 #define CSI_DISTURBANCE_COOLDOWN_FRAMES 30U
@@ -64,7 +75,6 @@
 #define CSI_DISPLAY_SUBCARRIERS         CSI_MAX_SUBCARRIERS
 #define CSI_CSV_ROW_MAX               2048U
 #define CSI_SERIAL_LOG_MIN_INTERVAL_US 50000U
-#define CSI_BROWSER_CAPTURE_MIN_INTERVAL_US 50000U
 #define CSI_AP_DEFAULT_CHANNEL            6U
 #define CSI_AP_DEFAULT_BROADCAST_MS      20U
 #define CSI_AP_MAX_CLIENTS                4U
@@ -85,9 +95,11 @@ typedef struct {
     uint16_t samples;
     float occupancy_sum;
     float motion_sum;
+    float micro_sum;
     float stability_sum;
     float occupancy_peak;
     float motion_peak;
+    float micro_peak;
 } csi_setup_metrics_t;
 
 /* ───────── processing state ───────── */
@@ -95,6 +107,7 @@ static float s_motion_threshold = 1.8f;
 static csi_detection_profile_t s_detection_profile;
 static bool s_detection_profile_custom = false;
 static uint8_t s_confirm_motion = 3;
+static uint8_t s_confirm_micro = CSI_MICRO_CONFIRM_FRAMES;
 static uint8_t s_confirm_clear = 8;
 static bool s_raw_logging_enabled = true;
 static bool s_detection_enabled = false;
@@ -105,6 +118,7 @@ static uint8_t s_ap_channel = CSI_AP_DEFAULT_CHANNEL;
 
 static csi_presence_state_t s_presence_state = CSI_PRESENCE_NO_PRESENCE;
 static uint8_t s_macro_frames = 0;
+static uint8_t s_micro_frames = 0;
 static uint8_t s_static_frames = 0;
 static uint8_t s_clear_frames = 0;
 static uint8_t s_presence_hold_frames = 0;
@@ -115,6 +129,7 @@ static uint32_t s_processed_frames = 0;
 
 static float s_occupancy_score = 0.0f;
 static float s_motion_score = 0.0f;
+static float s_micro_score = 0.0f;
 static float s_stability_score = 0.0f;
 static float s_packet_rate_hz = 0.0f;
 static float s_packet_rate_jitter_hz = 0.0f;
@@ -122,10 +137,14 @@ static float s_rssi_avg = -127.0f;
 static float s_last_occupancy_energy = 0.0f;
 static float s_last_motion_avg_energy = 0.0f;
 static float s_last_motion_energy = 0.0f;
+static float s_last_micro_energy = 0.0f;
 static float s_last_occupancy_ref = 0.0f;
 static float s_last_motion_ref = 0.0f;
+static float s_last_micro_ref = 0.0f;
 static float s_last_motion_enter = 0.0f;
 static float s_last_motion_clear = 0.0f;
+static float s_last_micro_enter = 0.0f;
+static float s_last_micro_clear = 0.0f;
 static float s_last_presence_enter = 0.0f;
 static float s_last_presence_clear = 0.0f;
 
@@ -133,12 +152,12 @@ static uint8_t s_num_sc = 0;
 static uint8_t s_valid_sc = 0;
 static bool s_raw_log_header_emitted = false;
 static uint64_t s_last_serial_log_us = 0;
-static uint64_t s_last_capture_enqueue_us = 0;
 static char s_csv_row_buf[CSI_CSV_ROW_MAX];
 static char s_manual_annotation[CSI_MANUAL_ANNOTATION_MAX] = "none";
 static float s_latest_amps[CSI_MAX_SUBCARRIERS];
 static float s_fast_features[CSI_MAX_SUBCARRIERS];
 static float s_slow_features[CSI_MAX_SUBCARRIERS];
+static float s_micro_features[CSI_MAX_SUBCARRIERS];
 static float s_display_features[CSI_MAX_SUBCARRIERS];
 static float s_empty_baseline[CSI_MAX_SUBCARRIERS];
 static bool s_feature_filters_ready = false;
@@ -151,6 +170,8 @@ static float s_empty_floor = 0.0f;
 static float s_empty_jitter = 0.10f;
 static float s_motion_floor = 0.0f;
 static float s_motion_jitter = 0.10f;
+static float s_micro_floor = 0.0f;
+static float s_micro_jitter = 0.10f;
 static int8_t s_last_rssi = -127;
 static int8_t s_min_rssi = 127;
 static int8_t s_max_rssi = -127;
@@ -163,8 +184,10 @@ static uint16_t s_guided_settle_frames_remaining = 0;
 static csi_setup_metrics_t s_guided_metrics[CSI_SETUP_COMPLETE + 1];
 static float s_guided_suggested_motion_threshold = 0.0f;
 static float s_guided_suggested_presence_enter = 0.0f;
+static float s_guided_suggested_micro_enter = 0.0f;
 static float s_guided_motion_contrast = 0.0f;
 static float s_guided_static_contrast = 0.0f;
+static float s_guided_micro_contrast = 0.0f;
 static bool s_guided_profile_applied = false;
 static char s_guided_profile_mode[16] = "incomplete";
 static char s_guided_result[16] = "incomplete";
@@ -266,6 +289,11 @@ static csi_detection_profile_t profile_from_motion_threshold(float threshold)
     presence_enter = fmaxf(0.98f, 0.98f + ((motion_enter - 1.0f) * 0.16f));
     profile.presence_enter = presence_enter;
     profile.presence_clear = fmaxf(0.82f, presence_enter * 0.86f);
+    profile.micro_enter = clampf_local(
+        fmaxf(presence_enter * 1.12f, motion_enter * 0.55f),
+        0.90f, motion_enter);
+    profile.micro_clear = fmaxf(presence_enter * 0.92f,
+                                profile.micro_enter * 0.80f);
 
     return profile;
 }
@@ -276,6 +304,10 @@ static csi_detection_profile_t sanitize_detection_profile(
     profile.motion_enter = clamp_motion_threshold(profile.motion_enter);
     profile.motion_clear = clampf_local(profile.motion_clear, 0.40f,
                                         profile.motion_enter);
+    profile.micro_enter = clampf_local(profile.micro_enter, 0.60f,
+                                      profile.motion_enter);
+    profile.micro_clear = clampf_local(profile.micro_clear, 0.40f,
+                                      profile.micro_enter);
     profile.presence_enter = clampf_local(profile.presence_enter, 0.60f, 6.00f);
     profile.presence_clear = clampf_local(profile.presence_clear, 0.40f,
                                          profile.presence_enter);
@@ -365,13 +397,15 @@ static float apply_notch_locked(uint8_t sc, float value)
 const char *csi_presence_state_to_string(csi_presence_state_t state)
 {
     switch (state) {
-    case CSI_PRESENCE_STATIC:
-        return "presence_static";
+    case CSI_PRESENCE_PRESENCE:
+        return "presence";
+    case CSI_PRESENCE_MICRO_MOTION:
+        return "micro_motion";
     case CSI_PRESENCE_MOTION:
-        return "presence_motion";
+        return "motion";
     case CSI_PRESENCE_NO_PRESENCE:
     default:
-        return "no_presence";
+        return "empty";
     }
 }
 
@@ -457,11 +491,13 @@ static void reset_processing_state_locked(void)
     memset(s_latest_amps, 0, sizeof(s_latest_amps));
     memset(s_fast_features, 0, sizeof(s_fast_features));
     memset(s_slow_features, 0, sizeof(s_slow_features));
+    memset(s_micro_features, 0, sizeof(s_micro_features));
     memset(s_display_features, 0, sizeof(s_display_features));
     memset(s_empty_baseline, 0, sizeof(s_empty_baseline));
 
     s_presence_state = CSI_PRESENCE_NO_PRESENCE;
     s_macro_frames = 0;
+    s_micro_frames = 0;
     s_static_frames = 0;
     s_clear_frames = 0;
     s_presence_hold_frames = 0;
@@ -472,6 +508,7 @@ static void reset_processing_state_locked(void)
 
     s_occupancy_score = 0.0f;
     s_motion_score = 0.0f;
+    s_micro_score = 0.0f;
     s_stability_score = 0.0f;
     s_packet_rate_hz = 0.0f;
     s_packet_rate_jitter_hz = 0.0f;
@@ -479,10 +516,14 @@ static void reset_processing_state_locked(void)
     s_last_occupancy_energy = 0.0f;
     s_last_motion_avg_energy = 0.0f;
     s_last_motion_energy = 0.0f;
+    s_last_micro_energy = 0.0f;
     s_last_occupancy_ref = 0.0f;
     s_last_motion_ref = 0.0f;
+    s_last_micro_ref = 0.0f;
     s_last_motion_enter = 0.0f;
     s_last_motion_clear = 0.0f;
+    s_last_micro_enter = 0.0f;
+    s_last_micro_clear = 0.0f;
     s_last_presence_enter = 0.0f;
     s_last_presence_clear = 0.0f;
 
@@ -490,7 +531,6 @@ static void reset_processing_state_locked(void)
     s_valid_sc = 0;
     s_raw_log_header_emitted = false;
     s_last_serial_log_us = 0;
-    s_last_capture_enqueue_us = 0;
     s_feature_filters_ready = false;
     s_baseline_ready = false;
     s_calibration_guard_blocked = false;
@@ -501,6 +541,8 @@ static void reset_processing_state_locked(void)
     s_empty_jitter = 0.10f;
     s_motion_floor = 0.0f;
     s_motion_jitter = 0.10f;
+    s_micro_floor = 0.0f;
+    s_micro_jitter = 0.10f;
     s_last_rssi = -127;
     s_min_rssi = 127;
     s_max_rssi = -127;
@@ -518,7 +560,6 @@ static void reset_processing_state_locked(void)
 static void restart_calibration_locked(bool blocked)
 {
     bool raw_log_header_emitted = s_raw_log_header_emitted;
-    uint64_t last_capture_enqueue_us = s_last_capture_enqueue_us;
     float packet_rate_hz = s_packet_rate_hz;
     int8_t last_rssi = s_last_rssi;
     uint64_t last_timestamp_us = s_last_timestamp_us;
@@ -532,7 +573,6 @@ static void restart_calibration_locked(bool blocked)
 
     reset_processing_state_locked();
     s_raw_log_header_emitted = raw_log_header_emitted;
-    s_last_capture_enqueue_us = last_capture_enqueue_us;
     s_packet_rate_hz = packet_rate_hz;
     s_packet_rate_jitter_hz = packet_rate_jitter_hz;
     s_rssi_avg = rssi_avg;
@@ -596,11 +636,13 @@ static void adapt_empty_baseline_locked(const float *slow_snapshot, uint8_t num_
 
 static void smooth_scores_locked(float raw_occupancy_score,
                                  float raw_motion_score,
+                                 float raw_micro_score,
                                  float raw_stability_score)
 {
     if (s_processed_frames <= CSI_WARMUP_FRAMES) {
         s_occupancy_score = raw_occupancy_score;
         s_motion_score = raw_motion_score;
+        s_micro_score = raw_micro_score;
         s_stability_score = raw_stability_score;
         return;
     }
@@ -609,6 +651,8 @@ static void smooth_scores_locked(float raw_occupancy_score,
                                   CSI_SCORE_ALPHA);
     s_motion_score = ema_blend(s_motion_score, raw_motion_score,
                                CSI_SCORE_ALPHA);
+    s_micro_score = ema_blend(s_micro_score, raw_micro_score,
+                              CSI_SCORE_ALPHA);
     s_stability_score = ema_blend(s_stability_score, raw_stability_score,
                                   CSI_STABILITY_ALPHA);
 }
@@ -622,6 +666,8 @@ static const char *guided_stage_to_string(csi_setup_stage_t stage)
         return "walk_test";
     case CSI_SETUP_STILL_TEST:
         return "still_test";
+    case CSI_SETUP_MICRO_TEST:
+        return "micro_test";
     case CSI_SETUP_CLEAR_TEST:
         return "clear_test";
     case CSI_SETUP_COMPLETE:
@@ -641,8 +687,10 @@ static void reset_guided_setup_locked(void)
     s_guided_settle_frames_remaining = 0;
     s_guided_suggested_motion_threshold = 0.0f;
     s_guided_suggested_presence_enter = 0.0f;
+    s_guided_suggested_micro_enter = 0.0f;
     s_guided_motion_contrast = 0.0f;
     s_guided_static_contrast = 0.0f;
+    s_guided_micro_contrast = 0.0f;
     s_guided_profile_applied = false;
     strlcpy(s_guided_profile_mode, "incomplete", sizeof(s_guided_profile_mode));
     strlcpy(s_guided_result, "incomplete", sizeof(s_guided_result));
@@ -673,38 +721,50 @@ static void update_guided_suggestions_locked(void)
     csi_setup_metrics_t *empty = &s_guided_metrics[CSI_SETUP_EMPTY_ROOM];
     csi_setup_metrics_t *walk = &s_guided_metrics[CSI_SETUP_WALK_TEST];
     csi_setup_metrics_t *still = &s_guided_metrics[CSI_SETUP_STILL_TEST];
+    csi_setup_metrics_t *micro = &s_guided_metrics[CSI_SETUP_MICRO_TEST];
     csi_setup_metrics_t *clear = &s_guided_metrics[CSI_SETUP_CLEAR_TEST];
     float empty_motion = setup_metric_mean(empty->motion_sum, empty->samples);
-    float walk_motion_mean = setup_metric_mean(walk->motion_sum, walk->samples);
+    float empty_micro = setup_metric_mean(empty->micro_sum, empty->samples);
     float still_occ = setup_metric_mean(still->occupancy_sum, still->samples);
+    float micro_mean = setup_metric_mean(micro->micro_sum, micro->samples);
     float clear_occ = setup_metric_mean(clear->occupancy_sum, clear->samples);
     float motion_contrast = walk->motion_peak - empty_motion;
     float static_contrast = still_occ - clear_occ;
+    float micro_contrast = micro_mean - empty_micro;
     bool has_motion_data = walk->samples > 0U;
     bool has_static_data = (still->samples > 0U) && (clear->samples > 0U);
+    bool has_micro_data = (micro->samples > 0U) && (clear->samples > 0U);
     bool static_unreliable = !has_static_data ||
         (static_contrast < 0.18f) ||
         (still_occ <= (clear_occ + 0.10f));
+    bool micro_unreliable = !has_micro_data ||
+        (micro_contrast < 0.25f) ||
+        (micro_mean <= (empty_micro + 0.15f));
     float motion_suggestion;
     float presence_suggestion;
+    float micro_suggestion;
 
     s_guided_motion_contrast = motion_contrast;
     s_guided_static_contrast = static_contrast;
+    s_guided_micro_contrast = micro_contrast;
 
     if (!has_motion_data || !has_static_data) {
         motion_suggestion = 0.0f;
         presence_suggestion = 0.0f;
+        micro_suggestion = 0.0f;
         strlcpy(s_guided_profile_mode, "incomplete",
                 sizeof(s_guided_profile_mode));
     } else if (motion_contrast < 0.45f) {
         motion_suggestion = fmaxf(1.0f, walk->motion_peak * 0.55f);
         presence_suggestion = 6.0f;
+        micro_suggestion = 0.0f;
         strlcpy(s_guided_profile_mode, "rejected",
                 sizeof(s_guided_profile_mode));
     } else if (static_unreliable) {
         motion_suggestion = clampf_local(walk->motion_peak * 0.55f,
                                          1.05f, 1.35f);
         presence_suggestion = 6.0f;
+        micro_suggestion = 0.0f;
         strlcpy(s_guided_profile_mode, "motion_only",
                 sizeof(s_guided_profile_mode));
     } else {
@@ -713,8 +773,19 @@ static void update_guided_suggestions_locked(void)
                                          1.05f, 2.20f);
         presence_suggestion = clampf_local(clear_occ + (static_contrast * 0.55f),
                                            0.80f, 3.00f);
-        strlcpy(s_guided_profile_mode, "balanced",
-                sizeof(s_guided_profile_mode));
+        if (micro_unreliable) {
+            micro_suggestion = 0.0f;
+            strlcpy(s_guided_profile_mode, "presence_only",
+                    sizeof(s_guided_profile_mode));
+        } else {
+            micro_suggestion = clampf_local(
+                fmaxf(empty_micro + (micro_contrast * 0.50f),
+                      presence_suggestion * 1.10f),
+                0.90f, 2.40f);
+            micro_suggestion = fminf(micro_suggestion, motion_suggestion);
+            strlcpy(s_guided_profile_mode, "balanced",
+                    sizeof(s_guided_profile_mode));
+        }
     }
 
     s_guided_suggested_motion_threshold =
@@ -722,27 +793,36 @@ static void update_guided_suggestions_locked(void)
                      CSI_MAX_MOTION_THRESHOLD);
     s_guided_suggested_presence_enter =
         clampf_local(presence_suggestion, 0.80f, 6.00f);
+    s_guided_suggested_micro_enter = (micro_suggestion > 0.0f) ?
+        clampf_local(micro_suggestion, 0.90f, 2.40f) : 0.0f;
     if (s_guided_active) {
         s_guided_profile_applied = false;
     }
 
-    if ((walk->samples == 0U) || (still->samples == 0U) || (clear->samples == 0U)) {
+    if ((walk->samples == 0U) || (still->samples == 0U) ||
+        (clear->samples == 0U)) {
         strlcpy(s_guided_result, "incomplete", sizeof(s_guided_result));
     } else if (strcmp(s_guided_profile_mode, "rejected") == 0) {
         strlcpy(s_guided_result, "weak", sizeof(s_guided_result));
     } else if (strcmp(s_guided_profile_mode, "motion_only") == 0) {
         strlcpy(s_guided_result, "motion_only", sizeof(s_guided_result));
-    } else if ((motion_contrast >= 1.40f) && (static_contrast >= 0.45f)) {
+    } else if (strcmp(s_guided_profile_mode, "presence_only") == 0) {
+        strlcpy(s_guided_result, "presence_only", sizeof(s_guided_result));
+    } else if ((motion_contrast >= 1.40f) &&
+               (static_contrast >= 0.45f) &&
+               (micro_contrast >= 0.45f)) {
         strlcpy(s_guided_result, "strong", sizeof(s_guided_result));
-    } else if ((motion_contrast >= 0.90f) && (static_contrast >= 0.25f)) {
+    } else if ((motion_contrast >= 0.90f) &&
+               (static_contrast >= 0.25f) &&
+               (micro_contrast >= 0.30f)) {
         strlcpy(s_guided_result, "good", sizeof(s_guided_result));
-    } else if ((motion_contrast >= 0.55f) || (static_contrast >= 0.18f)) {
+    } else if ((motion_contrast >= 0.55f) ||
+               (static_contrast >= 0.18f) ||
+               (micro_contrast >= 0.20f)) {
         strlcpy(s_guided_result, "fair", sizeof(s_guided_result));
     } else {
         strlcpy(s_guided_result, "weak", sizeof(s_guided_result));
     }
-
-    (void)walk_motion_mean;
 }
 
 static void accumulate_guided_setup_locked(void)
@@ -763,9 +843,11 @@ static void accumulate_guided_setup_locked(void)
     metrics->samples++;
     metrics->occupancy_sum += s_occupancy_score;
     metrics->motion_sum += s_motion_score;
+    metrics->micro_sum += s_micro_score;
     metrics->stability_sum += s_stability_score;
     metrics->occupancy_peak = fmaxf(metrics->occupancy_peak, s_occupancy_score);
     metrics->motion_peak = fmaxf(metrics->motion_peak, s_motion_score);
+    metrics->micro_peak = fmaxf(metrics->micro_peak, s_micro_score);
     update_guided_suggestions_locked();
 }
 
@@ -882,7 +964,7 @@ static void fill_setup_quality_locked(csi_status_t *out)
         strlcpy(out->setup_reason, "noisy_baseline",
                 sizeof(out->setup_reason));
     } else if (out->deployment_ready) {
-        strlcpy(out->setup_step, "Walk through, stand still, then leave to validate this location.",
+        strlcpy(out->setup_step, "Walk, sit still, test micro-motion, then leave.",
                 sizeof(out->setup_step));
         strlcpy(out->setup_reason, "ready_for_validation",
                 sizeof(out->setup_reason));
@@ -897,6 +979,7 @@ static void fill_setup_quality_locked(csi_status_t *out)
 static void update_presence_state_locked(float occupancy_energy,
                                          float motion_avg_energy,
                                          float motion_energy,
+                                         float micro_energy,
                                          const float *display_amps,
                                          const float *slow_snapshot,
                                          uint8_t num_sc,
@@ -906,16 +989,22 @@ static void update_presence_state_locked(float occupancy_energy,
 {
     float occupancy_ref;
     float motion_ref;
+    float micro_ref;
     float raw_occupancy_score;
     float raw_motion_score;
+    float raw_micro_score;
     float raw_stability_score;
     float presence_enter;
     float presence_clear;
     float motion_enter;
     float motion_clear;
+    float micro_enter;
+    float micro_clear;
     bool macro_candidate;
+    bool micro_candidate;
     bool static_candidate;
     bool maintain_motion_state;
+    bool maintain_micro_state;
     bool maintain_static_state;
     bool empty_candidate;
     bool quiet_scene;
@@ -946,17 +1035,27 @@ static void update_presence_state_locked(float occupancy_energy,
         s_motion_jitter = (s_processed_frames == 1) ? 0.10f :
             ema_blend(s_motion_jitter, fabsf(motion_energy - s_motion_floor),
                       CSI_MOTION_JITTER_ALPHA);
+        s_micro_floor = (s_processed_frames == 1) ? micro_energy :
+            ema_blend(s_micro_floor, micro_energy, CSI_MICRO_FLOOR_ALPHA);
+        s_micro_jitter = (s_processed_frames == 1) ? 0.10f :
+            ema_blend(s_micro_jitter, fabsf(micro_energy - s_micro_floor),
+                      CSI_MICRO_JITTER_ALPHA);
 
         s_occupancy_score = 0.0f;
         s_motion_score = 0.0f;
+        s_micro_score = 0.0f;
         s_stability_score = 1.0f;
         s_last_occupancy_energy = occupancy_energy;
         s_last_motion_avg_energy = motion_avg_energy;
         s_last_motion_energy = motion_energy;
+        s_last_micro_energy = micro_energy;
         s_last_occupancy_ref = s_empty_floor;
         s_last_motion_ref = s_motion_floor;
+        s_last_micro_ref = s_micro_floor;
         s_last_motion_enter = s_detection_profile.motion_enter;
         s_last_motion_clear = 0.0f;
+        s_last_micro_enter = s_detection_profile.micro_enter;
+        s_last_micro_clear = 0.0f;
         s_last_presence_enter = 0.0f;
         s_last_presence_clear = 0.0f;
         s_presence_state = CSI_PRESENCE_NO_PRESENCE;
@@ -967,10 +1066,13 @@ static void update_presence_state_locked(float occupancy_energy,
                 s_empty_floor + fmaxf(0.18f, s_empty_jitter * 2.8f);
             float motion_guard =
                 s_motion_floor + fmaxf(0.18f, s_motion_jitter * 3.2f);
+            float micro_guard =
+                s_micro_floor + fmaxf(0.12f, s_micro_jitter * 3.0f);
 
             occupied_calibration_scene =
                 (occupancy_energy > occupancy_guard) ||
                 (motion_energy > motion_guard) ||
+                (micro_energy > micro_guard) ||
                 (motion_avg_energy > (motion_guard * 0.82f));
         }
 
@@ -978,9 +1080,10 @@ static void update_presence_state_locked(float occupancy_energy,
             if (s_calibration_guard_cooldown == 0U) {
                 ESP_LOGW(TAG,
                          "Calibration blocked by occupied scene "
-                         "(occ=%.2f motion=%.2f avg=%.2f). "
+                         "(occ=%.2f motion=%.2f micro=%.2f avg=%.2f). "
                          "Clear the area or enable force calibration.",
-                         occupancy_energy, motion_energy, motion_avg_energy);
+                         occupancy_energy, motion_energy, micro_energy,
+                         motion_avg_energy);
             }
             restart_calibration_locked(true);
             return;
@@ -999,50 +1102,69 @@ static void update_presence_state_locked(float occupancy_energy,
                           s_empty_floor + (s_empty_jitter * CSI_OCCUPANCY_JITTER_GAIN));
     motion_ref = fmaxf(CSI_MIN_MOTION_REF,
                        s_motion_floor + (s_motion_jitter * CSI_MOTION_JITTER_GAIN));
+    micro_ref = fmaxf(CSI_MIN_MICRO_REF,
+                      s_micro_floor + (s_micro_jitter * CSI_MICRO_JITTER_GAIN));
 
     raw_occupancy_score = occupancy_energy / occupancy_ref;
     raw_motion_score = motion_energy / motion_ref;
+    raw_micro_score = micro_energy / micro_ref;
     raw_stability_score = occupancy_energy /
-        (occupancy_energy + motion_avg_energy + 0.001f);
+        (occupancy_energy + motion_avg_energy + (micro_energy * 1.5f) + 0.001f);
 
-    smooth_scores_locked(raw_occupancy_score,
-                         raw_motion_score, raw_stability_score);
+    smooth_scores_locked(raw_occupancy_score, raw_motion_score,
+                         raw_micro_score, raw_stability_score);
     accumulate_guided_setup_locked();
 
     motion_enter = s_detection_profile.motion_enter;
     motion_clear = s_detection_profile.motion_clear;
+    micro_enter = s_detection_profile.micro_enter;
+    micro_clear = s_detection_profile.micro_clear;
     presence_enter = s_detection_profile.presence_enter;
     presence_clear = s_detection_profile.presence_clear;
     s_last_occupancy_energy = occupancy_energy;
     s_last_motion_avg_energy = motion_avg_energy;
     s_last_motion_energy = motion_energy;
+    s_last_micro_energy = micro_energy;
     s_last_occupancy_ref = occupancy_ref;
     s_last_motion_ref = motion_ref;
+    s_last_micro_ref = micro_ref;
     s_last_motion_enter = motion_enter;
     s_last_motion_clear = motion_clear;
+    s_last_micro_enter = micro_enter;
+    s_last_micro_clear = micro_clear;
     s_last_presence_enter = presence_enter;
     s_last_presence_clear = presence_clear;
 
-    /* ── 3-state FSM candidates ── */
+    /* ── 4-state FSM candidates: motion > micro-motion > presence ── */
     macro_candidate = (s_motion_score >= motion_enter) &&
         ((s_motion_score >= (motion_enter * 1.10f)) ||
          (s_presence_state == CSI_PRESENCE_MOTION));
-    static_candidate = ((s_occupancy_score >= presence_enter) &&
+    micro_candidate = !macro_candidate &&
+        (s_micro_score >= micro_enter) &&
+        (s_motion_score < motion_enter) &&
+        ((s_occupancy_score >= (presence_clear * 0.90f)) ||
+         (s_presence_state != CSI_PRESENCE_NO_PRESENCE));
+    static_candidate = !macro_candidate && !micro_candidate &&
+        (s_occupancy_score >= presence_enter) &&
         (s_stability_score >= 0.52f) &&
-        (s_motion_score < motion_enter)) ||
-        ((s_presence_state != CSI_PRESENCE_NO_PRESENCE) &&
-         (s_occupancy_score >= (presence_clear * 0.98f)) &&
-         (s_stability_score >= 0.42f) &&
-         (s_motion_score < motion_enter));
+        (s_motion_score < motion_enter) &&
+        (s_micro_score < micro_enter);
     maintain_motion_state = (s_presence_state == CSI_PRESENCE_MOTION) &&
         (s_motion_score >= motion_clear);
-    maintain_static_state = (s_presence_state == CSI_PRESENCE_STATIC) &&
+    maintain_micro_state =
+        (s_presence_state == CSI_PRESENCE_MICRO_MOTION) &&
+        (s_motion_score < motion_enter) &&
+        (s_micro_score >= micro_clear) &&
+        (s_occupancy_score >= (presence_clear * 0.90f));
+    maintain_static_state = (s_presence_state == CSI_PRESENCE_PRESENCE) &&
         (s_occupancy_score >= (presence_clear * 0.98f)) &&
         (s_stability_score >= 0.42f) &&
-        (s_motion_score < motion_enter);
+        (s_motion_score < motion_enter) &&
+        (s_micro_score < micro_enter);
 
-    if (macro_candidate || static_candidate ||
-        maintain_motion_state || maintain_static_state) {
+    if (macro_candidate || micro_candidate || static_candidate ||
+        maintain_motion_state || maintain_micro_state ||
+        maintain_static_state) {
         s_presence_hold_frames = CSI_PRESENCE_HOLD_FRAMES;
     } else if (s_presence_hold_frames > 0) {
         s_presence_hold_frames--;
@@ -1050,10 +1172,13 @@ static void update_presence_state_locked(float occupancy_energy,
 
     empty_candidate = (s_occupancy_score <= (presence_clear * 0.88f)) &&
         (s_motion_score <= motion_clear) &&
+        (s_micro_score <= micro_clear) &&
         (s_presence_hold_frames == 0);
 
     s_macro_frames = macro_candidate ?
         (uint8_t)fminf((float)UINT8_MAX, (float)(s_macro_frames + 1)) : 0;
+    s_micro_frames = micro_candidate ?
+        (uint8_t)fminf((float)UINT8_MAX, (float)(s_micro_frames + 1)) : 0;
     s_static_frames = static_candidate ?
         (uint8_t)fminf((float)UINT8_MAX, (float)(s_static_frames + 1)) : 0;
     s_clear_frames = empty_candidate ?
@@ -1062,8 +1187,11 @@ static void update_presence_state_locked(float occupancy_energy,
     new_state = s_presence_state;
     if ((s_macro_frames >= s_confirm_motion) || maintain_motion_state) {
         new_state = CSI_PRESENCE_MOTION;
-    } else if ((s_static_frames >= CSI_STATIC_CONFIRM_FRAMES) || maintain_static_state) {
-        new_state = CSI_PRESENCE_STATIC;
+    } else if ((s_micro_frames >= s_confirm_micro) || maintain_micro_state) {
+        new_state = CSI_PRESENCE_MICRO_MOTION;
+    } else if ((s_static_frames >= CSI_STATIC_CONFIRM_FRAMES) ||
+               maintain_static_state) {
+        new_state = CSI_PRESENCE_PRESENCE;
     } else if (s_clear_frames >= s_confirm_clear) {
         new_state = CSI_PRESENCE_NO_PRESENCE;
     }
@@ -1073,10 +1201,12 @@ static void update_presence_state_locked(float occupancy_energy,
     }
     if (s_presence_state != new_state) {
         ESP_LOGI(TAG,
-                 "Radar state -> %s (occ=%.2f motion=%.2f stability=%.2f rssi=%d)",
+                 "Radar state -> %s (occ=%.2f motion=%.2f micro=%.2f "
+                 "stability=%.2f rssi=%d)",
                  csi_presence_state_to_string(new_state),
                  s_occupancy_score,
                  s_motion_score,
+                 s_micro_score,
                  s_stability_score,
                  rssi);
         s_presence_state = new_state;
@@ -1098,7 +1228,8 @@ static void update_presence_state_locked(float occupancy_energy,
 
     quiet_scene = (s_presence_state == CSI_PRESENCE_NO_PRESENCE) &&
         (s_occupancy_score <= presence_clear) &&
-        (s_motion_score <= motion_clear);
+        (s_motion_score <= motion_clear) &&
+        (s_micro_score <= micro_clear);
 
     if (quiet_scene) {
         adapt_empty_baseline_locked(slow_snapshot, num_sc,
@@ -1113,6 +1244,11 @@ static void update_presence_state_locked(float occupancy_energy,
         s_motion_jitter = ema_blend(s_motion_jitter,
                                     fabsf(motion_energy - s_motion_floor),
                                     CSI_MOTION_JITTER_ALPHA);
+        s_micro_floor = ema_blend(s_micro_floor, micro_energy,
+                                  CSI_MICRO_FLOOR_ALPHA);
+        s_micro_jitter = ema_blend(s_micro_jitter,
+                                   fabsf(micro_energy - s_micro_floor),
+                                   CSI_MICRO_JITTER_ALPHA);
     } else {
         adapt_empty_baseline_locked(slow_snapshot, num_sc,
                                     CSI_EMPTY_BASELINE_HOLD_ALPHA);
@@ -1122,34 +1258,26 @@ static void update_presence_state_locked(float occupancy_energy,
         s_motion_jitter = ema_blend(s_motion_jitter,
                                     fabsf(motion_energy - s_motion_floor),
                                     0.01f);
+        s_micro_jitter = ema_blend(s_micro_jitter,
+                                   fabsf(micro_energy - s_micro_floor),
+                                   0.01f);
     }
 
     s_empty_jitter = fmaxf(s_empty_jitter, 0.02f);
     s_motion_jitter = fmaxf(s_motion_jitter, 0.02f);
+    s_micro_jitter = fmaxf(s_micro_jitter, 0.02f);
     push_display_amplitudes_locked(display_amps, num_sc);
 }
 
 static void log_raw_frame_locked(const csi_frame_t *frame)
 {
-    bool serial_enabled;
-    bool capture_enabled;
-    bool log_stream_enabled;
-    bool emit_serial;
-    bool enqueue_capture;
-    bool enqueue_log_stream;
+    bool emit_serial = false;
     uint16_t offset;
     uint8_t num_sc;
     uint8_t sc;
     size_t pos = 0;
 
-    serial_enabled = s_raw_logging_enabled;
-    capture_enabled = http_server_capture_is_enabled();
-    log_stream_enabled = http_server_log_stream_is_enabled();
-    emit_serial = false;
-    enqueue_capture = false;
-    enqueue_log_stream = false;
-
-    if ((!serial_enabled && !capture_enabled && !log_stream_enabled) || !frame) {
+    if (!s_raw_logging_enabled || !frame) {
         return;
     }
 
@@ -1163,42 +1291,30 @@ static void log_raw_frame_locked(const csi_frame_t *frame)
         num_sc = CSI_MAX_SUBCARRIERS;
     }
 
-    if (serial_enabled && !s_raw_log_header_emitted) {
+    if (!s_raw_log_header_emitted) {
         printf("CSI_DATA_HEADER,"
                "timestamp_us,rssi,num_subcarriers,valid_subcarriers,processed_frames,"
                "packet_rate_hz,detection_enabled,baseline_ready,calibration_percent,presence_state,"
                "manual_annotation,force_calibration_enabled,calibration_guard_blocked,calibration_guard_hits,"
-               "occupancy_score,motion_score,stability_score,"
-               "occupancy_energy,motion_avg_energy,motion_energy,"
-               "occupancy_ref,motion_ref,"
-               "motion_threshold,motion_enter,motion_clear,"
+               "occupancy_score,motion_score,micro_score,stability_score,"
+               "occupancy_energy,motion_avg_energy,motion_energy,micro_energy,"
+               "occupancy_ref,motion_ref,micro_ref,"
+               "motion_threshold,motion_enter,motion_clear,micro_enter,micro_clear,"
                "presence_enter,presence_clear,"
-               "macro_frames,static_frames,clear_frames,presence_hold_frames,"
-               "state_event_count,disturbance_count,notch_hz,last_timestamp_us,src_mac,iq_vector\n");
+               "macro_frames,micro_frames,static_frames,clear_frames,presence_hold_frames,"
+               "guided_stage,state_event_count,disturbance_count,notch_hz,last_timestamp_us,"
+               "src_mac,iq_vector\n");
         s_raw_log_header_emitted = true;
     }
 
-    if (serial_enabled &&
-        ((s_last_serial_log_us == 0) ||
-         ((frame->timestamp_us - s_last_serial_log_us) >=
-          CSI_SERIAL_LOG_MIN_INTERVAL_US))) {
+    if ((s_last_serial_log_us == 0) ||
+        ((frame->timestamp_us - s_last_serial_log_us) >=
+         CSI_SERIAL_LOG_MIN_INTERVAL_US)) {
         emit_serial = true;
         s_last_serial_log_us = frame->timestamp_us;
     }
 
-    if (capture_enabled &&
-        ((s_last_capture_enqueue_us == 0) ||
-         ((frame->timestamp_us - s_last_capture_enqueue_us) >=
-          CSI_BROWSER_CAPTURE_MIN_INTERVAL_US))) {
-        enqueue_capture = true;
-        s_last_capture_enqueue_us = frame->timestamp_us;
-    }
-
-    if (log_stream_enabled) {
-        enqueue_log_stream = true;
-    }
-
-    if (!emit_serial && !enqueue_capture && !enqueue_log_stream) {
+    if (!emit_serial) {
         return;
     }
 
@@ -1206,13 +1322,13 @@ static void log_raw_frame_locked(const csi_frame_t *frame)
         s_csv_row_buf + pos, sizeof(s_csv_row_buf) - pos,
         "CSI_DATA,%llu,%d,%u,%u,%lu,%.3f,%u,%u,%u,%s,"
         "%s,%u,%u,%lu,"
+        "%.3f,%.3f,%.3f,%.3f,"
+        "%.3f,%.3f,%.3f,%.3f,"
         "%.3f,%.3f,%.3f,"
-        "%.3f,%.3f,%.3f,"
+        "%.3f,%.3f,%.3f,%.3f,%.3f,"
         "%.3f,%.3f,"
-        "%.3f,%.3f,%.3f,"
-        "%.3f,%.3f,"
-        "%u,%u,%u,%u,"
-        "%lu,%lu,%.3f,%llu,"
+        "%u,%u,%u,%u,%u,"
+        "%s,%lu,%lu,%.3f,%llu,"
         "%02x:%02x:%02x:%02x:%02x:%02x,",
         (unsigned long long)frame->timestamp_us,
         frame->rssi,
@@ -1232,21 +1348,28 @@ static void log_raw_frame_locked(const csi_frame_t *frame)
         (unsigned long)s_calibration_guard_hits,
         (double)s_occupancy_score,
         (double)s_motion_score,
+        (double)s_micro_score,
         (double)s_stability_score,
         (double)s_last_occupancy_energy,
         (double)s_last_motion_avg_energy,
         (double)s_last_motion_energy,
+        (double)s_last_micro_energy,
         (double)s_last_occupancy_ref,
         (double)s_last_motion_ref,
+        (double)s_last_micro_ref,
         (double)s_motion_threshold,
         (double)s_last_motion_enter,
         (double)s_last_motion_clear,
+        (double)s_last_micro_enter,
+        (double)s_last_micro_clear,
         (double)s_last_presence_enter,
         (double)s_last_presence_clear,
         (unsigned)s_macro_frames,
+        (unsigned)s_micro_frames,
         (unsigned)s_static_frames,
         (unsigned)s_clear_frames,
         (unsigned)s_presence_hold_frames,
+        guided_stage_to_string(s_guided_stage),
         (unsigned long)s_state_event_count,
         (unsigned long)s_disturbance_event_count,
         (double)s_notch_freq_hz,
@@ -1269,17 +1392,7 @@ static void log_raw_frame_locked(const csi_frame_t *frame)
     }
     s_csv_row_buf[sizeof(s_csv_row_buf) - 1U] = '\0';
 
-    if (emit_serial) {
-        printf("%s\n", s_csv_row_buf);
-    }
-
-    if (enqueue_capture) {
-        http_server_capture_enqueue_csv(s_csv_row_buf);
-    }
-
-    if (enqueue_log_stream) {
-        http_server_log_enqueue_csv(s_csv_row_buf);
-    }
+    printf("%s\n", s_csv_row_buf);
 }
 
 static void process_csi_frame(const csi_frame_t *frame)
@@ -1294,7 +1407,9 @@ static void process_csi_frame(const csi_frame_t *frame)
     uint8_t valid_sc = 0;
     float occupancy_sum = 0.0f;
     float motion_sum = 0.0f;
+    float micro_sum = 0.0f;
     float peak_motion = 0.0f;
+    float peak_micro = 0.0f;
     bool initialized = s_feature_filters_ready;
 
     memset(raw_amps, 0, sizeof(raw_amps));
@@ -1355,6 +1470,7 @@ static void process_csi_frame(const csi_frame_t *frame)
         if (!initialized) {
             s_fast_features[sc] = filtered;
             s_slow_features[sc] = filtered;
+            s_micro_features[sc] = filtered;
             s_empty_baseline[sc] = filtered;
             continue;
         }
@@ -1364,11 +1480,19 @@ static void process_csi_frame(const csi_frame_t *frame)
         s_slow_features[sc] = ema_blend(s_slow_features[sc], filtered,
                                         CSI_SLOW_FEATURE_ALPHA);
         slow_snapshot[sc] = s_slow_features[sc];
+        s_micro_features[sc] = ema_blend(s_micro_features[sc], filtered,
+                                         CSI_MICRO_FEATURE_ALPHA);
 
         band_energy = fabsf(s_fast_features[sc] - s_slow_features[sc]);
         motion_sum += band_energy;
         if (band_energy > peak_motion) {
             peak_motion = band_energy;
+        }
+
+        band_energy = fabsf(s_slow_features[sc] - s_micro_features[sc]);
+        micro_sum += band_energy;
+        if (band_energy > peak_micro) {
+            peak_micro = band_energy;
         }
 
         occupancy_sum += fabsf(s_slow_features[sc] - s_empty_baseline[sc]);
@@ -1384,6 +1508,7 @@ static void process_csi_frame(const csi_frame_t *frame)
         occupancy_sum / (float)valid_sc,
         motion_sum / (float)valid_sc,
         ((motion_sum / (float)valid_sc) * 0.65f) + (peak_motion * 0.35f),
+        ((micro_sum / (float)valid_sc) * 0.70f) + (peak_micro * 0.30f),
         display_amps,
         slow_snapshot,
         num_sc,
@@ -1550,7 +1675,8 @@ static void wifi_event_handler(void *arg, esp_event_base_t event_base,
             xEventGroupClearBits(s_wifi_event_group, WIFI_FAIL_BIT);
             xEventGroupSetBits(s_wifi_event_group, WIFI_CONNECTED_BIT);
             ESP_LOGW(TAG, "====================================");
-            ESP_LOGW(TAG, "  DEDICATED AP ONLINE: http://%s/", s_remote_addr);
+            ESP_LOGW(TAG, "  DEDICATED AP ONLINE: %s", s_remote_addr);
+            ESP_LOGW(TAG, "  Connect the Vaka mobile app over BLE.");
             ESP_LOGW(TAG, "====================================");
             return;
         }
@@ -1658,10 +1784,12 @@ static void wifi_event_handler(void *arg, esp_event_base_t event_base,
 
         snprintf(s_remote_addr, sizeof(s_remote_addr), IPSTR,
                  IP2STR(&event->ip_info.ip));
-        esp_wifi_set_ps(WIFI_PS_NONE);
+        /* Modem sleep lets Wi-Fi yield to BLE for software coexistence. */
+        esp_wifi_set_ps(WIFI_PS_MIN_MODEM);
 
         ESP_LOGW(TAG, "====================================");
-        ESP_LOGW(TAG, "  DEVICE IS ONLINE: http://%s/", s_remote_addr);
+        ESP_LOGW(TAG, "  DEVICE IS ONLINE: %s", s_remote_addr);
+        ESP_LOGW(TAG, "  Connect the Vaka mobile app over BLE.");
         ESP_LOGW(TAG, "====================================");
 
         s_retry_cnt = 0;
@@ -1715,15 +1843,19 @@ static void led_status_task(void *arg)
         } else if (state == CSI_PRESENCE_MOTION) {
             gpio_set_level(BOARD_LED_GPIO, 0);
             vTaskDelay(pdMS_TO_TICKS(200));
-        } else if (state == CSI_PRESENCE_STATIC) {
+        } else if (state == CSI_PRESENCE_MICRO_MOTION) {
+            for (int i = 0; i < 3; i++) {
+                gpio_set_level(BOARD_LED_GPIO, 0);
+                vTaskDelay(pdMS_TO_TICKS(55));
+                gpio_set_level(BOARD_LED_GPIO, 1);
+                vTaskDelay(pdMS_TO_TICKS(80));
+            }
+            vTaskDelay(pdMS_TO_TICKS(1655));
+        } else if (state == CSI_PRESENCE_PRESENCE) {
             gpio_set_level(BOARD_LED_GPIO, 0);
-            vTaskDelay(pdMS_TO_TICKS(50));
+            vTaskDelay(pdMS_TO_TICKS(120));
             gpio_set_level(BOARD_LED_GPIO, 1);
-            vTaskDelay(pdMS_TO_TICKS(150));
-            gpio_set_level(BOARD_LED_GPIO, 0);
-            vTaskDelay(pdMS_TO_TICKS(50));
-            gpio_set_level(BOARD_LED_GPIO, 1);
-            vTaskDelay(pdMS_TO_TICKS(1750));
+            vTaskDelay(pdMS_TO_TICKS(1880));
         } else {
             gpio_set_level(BOARD_LED_GPIO, 0);
             vTaskDelay(pdMS_TO_TICKS(50));
@@ -1775,6 +1907,8 @@ esp_err_t csi_engine_init(const csi_config_t *cfg)
         sanitize_detection_profile(profile_from_motion_threshold(s_motion_threshold));
     s_detection_profile_custom = false;
     s_confirm_motion = clamp_confirm_frames(cfg->motion_confirm_frames, 2);
+    s_confirm_micro = clamp_confirm_frames(cfg->micro_confirm_frames,
+                                           CSI_MICRO_CONFIRM_FRAMES);
     s_confirm_clear = clamp_confirm_frames(cfg->clear_confirm_frames, 8);
     s_raw_logging_enabled = cfg->raw_logging_enabled;
     s_detection_enabled = false;
@@ -1903,10 +2037,12 @@ esp_err_t csi_engine_init(const csi_config_t *cfg)
 
     ESP_LOGI(TAG,
              "Wi-Fi role=%s started. motion_threshold=%.2f motion_frames=%u "
-             "clear_frames=%u raw_logging=%s ap_channel=%u ap_broadcast_ms=%u",
+             "micro_frames=%u clear_frames=%u raw_logging=%s ap_channel=%u "
+             "ap_broadcast_ms=%u",
              csi_wifi_role_to_string(s_wifi_role),
              s_motion_threshold,
              s_confirm_motion,
+             s_confirm_micro,
              s_confirm_clear,
              s_raw_logging_enabled ? "on" : "off",
              s_ap_channel,
@@ -1925,6 +2061,7 @@ void csi_engine_get_status(csi_status_t *out)
     out->presence_state = s_presence_state;
     out->occupancy_score = s_occupancy_score;
     out->motion_score = s_motion_score;
+    out->micro_motion_score = s_micro_score;
     out->stability_score = s_stability_score;
     out->packet_rate_hz = s_packet_rate_hz;
     out->packet_rate_jitter_hz = s_packet_rate_jitter_hz;
@@ -1932,12 +2069,19 @@ void csi_engine_get_status(csi_status_t *out)
     out->occupancy_energy = s_last_occupancy_energy;
     out->motion_avg_energy = s_last_motion_avg_energy;
     out->motion_energy = s_last_motion_energy;
+    out->micro_motion_energy = s_last_micro_energy;
     out->occupancy_ref = s_last_occupancy_ref;
     out->motion_ref = s_last_motion_ref;
+    out->micro_motion_ref = s_last_micro_ref;
     out->motion_enter_threshold = s_last_motion_enter;
     out->motion_clear_threshold = s_last_motion_clear;
+    out->micro_enter_threshold = s_last_micro_enter;
+    out->micro_clear_threshold = s_last_micro_clear;
     out->presence_enter_threshold = s_last_presence_enter;
     out->presence_clear_threshold = s_last_presence_clear;
+    out->motion_confirm_frames = s_confirm_motion;
+    out->micro_confirm_frames = s_confirm_micro;
+    out->clear_confirm_frames = s_confirm_clear;
     out->num_subcarriers = s_num_sc;
     out->valid_subcarriers = s_valid_sc;
     out->state_event_count = s_state_event_count;
@@ -1945,6 +2089,7 @@ void csi_engine_get_status(csi_status_t *out)
     out->processed_frame_count = s_processed_frames;
     out->queue_drop_count = s_csi_queue_drops;
     out->macro_frames = s_macro_frames;
+    out->micro_frames = s_micro_frames;
     out->static_frames = s_static_frames;
     out->clear_frames = s_clear_frames;
     out->presence_hold_frames = s_presence_hold_frames;
@@ -1986,6 +2131,9 @@ void csi_engine_get_status(csi_status_t *out)
     out->guided_still_motion_mean = setup_metric_mean(
         s_guided_metrics[CSI_SETUP_STILL_TEST].motion_sum,
         s_guided_metrics[CSI_SETUP_STILL_TEST].samples);
+    out->guided_micro_score_mean = setup_metric_mean(
+        s_guided_metrics[CSI_SETUP_MICRO_TEST].micro_sum,
+        s_guided_metrics[CSI_SETUP_MICRO_TEST].samples);
     out->guided_clear_occupancy_mean = setup_metric_mean(
         s_guided_metrics[CSI_SETUP_CLEAR_TEST].occupancy_sum,
         s_guided_metrics[CSI_SETUP_CLEAR_TEST].samples);
@@ -1996,11 +2144,13 @@ void csi_engine_get_status(csi_status_t *out)
         s_guided_suggested_motion_threshold;
     out->guided_suggested_presence_enter =
         s_guided_suggested_presence_enter;
+    out->guided_suggested_micro_enter = s_guided_suggested_micro_enter;
     out->guided_profile_applied = s_guided_profile_applied;
     out->guided_sampling = s_guided_sampling;
     out->guided_settle_frames_remaining = s_guided_settle_frames_remaining;
     out->guided_motion_contrast = s_guided_motion_contrast;
     out->guided_static_contrast = s_guided_static_contrast;
+    out->guided_micro_contrast = s_guided_micro_contrast;
     strlcpy(out->guided_profile_mode, s_guided_profile_mode,
             sizeof(out->guided_profile_mode));
     strlcpy(out->guided_result, s_guided_result, sizeof(out->guided_result));
@@ -2071,6 +2221,10 @@ void csi_engine_set_profile_threshold(const char *name, float threshold)
         profile.motion_enter = threshold;
     } else if (strcmp(name, "motion_clear") == 0) {
         profile.motion_clear = threshold;
+    } else if (strcmp(name, "micro_enter") == 0) {
+        profile.micro_enter = threshold;
+    } else if (strcmp(name, "micro_clear") == 0) {
+        profile.micro_clear = threshold;
     } else if (strcmp(name, "presence_enter") == 0) {
         profile.presence_enter = threshold;
     } else if (strcmp(name, "presence_clear") == 0) {
@@ -2084,6 +2238,26 @@ void csi_engine_set_profile_threshold(const char *name, float threshold)
     xSemaphoreGive(s_mutex);
 
     ESP_LOGI(TAG, "Profile threshold %s updated to %.2f.", name, threshold);
+}
+
+void csi_engine_set_confirm_frames(uint8_t motion_frames,
+                                    uint8_t micro_frames,
+                                    uint8_t clear_frames)
+{
+    if (!s_mutex) {
+        return;
+    }
+
+    xSemaphoreTake(s_mutex, portMAX_DELAY);
+    s_confirm_motion = clamp_confirm_frames(motion_frames, 2);
+    s_confirm_micro = clamp_confirm_frames(micro_frames,
+                                           CSI_MICRO_CONFIRM_FRAMES);
+    s_confirm_clear = clamp_confirm_frames(clear_frames, 8);
+    xSemaphoreGive(s_mutex);
+
+    ESP_LOGI(TAG, "Confirm frames updated: motion=%u micro=%u clear=%u",
+             (unsigned)s_confirm_motion, (unsigned)s_confirm_micro,
+             (unsigned)s_confirm_clear);
 }
 
 void csi_engine_set_raw_logging(bool enabled)
@@ -2288,6 +2462,11 @@ void csi_engine_guided_setup_apply_profile(void)
         profile = profile_from_motion_threshold(s_guided_suggested_motion_threshold);
         profile.presence_enter = s_guided_suggested_presence_enter;
         profile.presence_clear = fmaxf(0.62f, profile.presence_enter * 0.86f);
+        if (s_guided_suggested_micro_enter > 0.0f) {
+            profile.micro_enter = s_guided_suggested_micro_enter;
+            profile.micro_clear = fmaxf(0.60f,
+                                        profile.micro_enter * 0.80f);
+        }
         if (strcmp(s_guided_profile_mode, "motion_only") == 0) {
             profile.motion_clear = fminf(profile.motion_enter,
                 fmaxf(profile.motion_clear, fmaxf(0.98f,

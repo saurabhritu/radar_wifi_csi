@@ -32,11 +32,15 @@ class RadarBleService {
   final Uuid _commandUuid = Uuid.parse(RadarGatt.command);
   final Uuid _amplitudeUuid = Uuid.parse(RadarGatt.amplitudes);
   final Uuid _infoUuid = Uuid.parse(RadarGatt.info);
+  final Uuid _shadowUuid = Uuid.parse(RadarGatt.shadow);
 
   StreamSubscription<DiscoveredDevice>? _scanSub;
   StreamSubscription<ConnectionStateUpdate>? _connSub;
   StreamSubscription<List<int>>? _telemetrySub;
   StreamSubscription<List<int>>? _amplitudeSub;
+  StreamSubscription<List<int>>? _shadowSub;
+  bool _hasShadowChar = false;
+  bool get hasShadowCharacteristic => _hasShadowChar;
 
   String? _connectedId;
   String? get connectedId => _connectedId;
@@ -101,6 +105,8 @@ class RadarBleService {
     required void Function(int mtu) onReady,
     required void Function(TelemetryPacket packet) onTelemetry,
     required void Function(AmplitudeFrame frame) onAmplitude,
+    void Function(ShadowTelemetry packet)? onShadow,
+    void Function(bool available)? onShadowAvailability,
     required void Function(Object error) onError,
   }) {
     disconnect();
@@ -142,13 +148,22 @@ class RadarBleService {
                   }
                 }
                 if (session != _session) return;
-                await _ble.getDiscoveredServices(deviceId);
+                final services = await _ble.getDiscoveredServices(deviceId);
+                _hasShadowChar = services.any(
+                  (svc) =>
+                      svc.id == _serviceUuid &&
+                      svc.characteristics.any((c) => c.id == _shadowUuid),
+                );
               } catch (error) {
                 debugPrint('Service discovery warning: $error');
               }
               if (session != _session) return;
+              onShadowAvailability?.call(_hasShadowChar);
               _subscribeTelemetry(deviceId, onTelemetry, onError);
               _subscribeAmplitudes(deviceId, onAmplitude, onError);
+              if (_hasShadowChar && onShadow != null) {
+                _subscribeShadow(deviceId, onShadow);
+              }
               onReady(mtu);
             } else if (update.connectionState ==
                 DeviceConnectionState.disconnected) {
@@ -200,11 +215,35 @@ class RadarBleService {
         }, onError: onError);
   }
 
+  void _subscribeShadow(
+    String deviceId,
+    void Function(ShadowTelemetry packet) onPacket,
+  ) {
+    _shadowSub?.cancel();
+    _shadowSub = _ble
+        .subscribeToCharacteristic(_char(deviceId, _shadowUuid))
+        .listen(
+          (bytes) {
+            try {
+              onPacket(ShadowTelemetry.decode(Uint8List.fromList(bytes)));
+            } catch (error) {
+              debugPrint('Shadow decode ignored: $error');
+            }
+          },
+          onError: (Object error) {
+            debugPrint('Shadow notify warning: $error');
+          },
+        );
+  }
+
   void _cleanupSubscriptions() {
     _telemetrySub?.cancel();
     _telemetrySub = null;
     _amplitudeSub?.cancel();
     _amplitudeSub = null;
+    _shadowSub?.cancel();
+    _shadowSub = null;
+    _hasShadowChar = false;
   }
 
   void disconnect() {
@@ -253,6 +292,13 @@ class RadarBleService {
     final id = _connectedId!;
     final bytes = await _ble.readCharacteristic(_char(id, _amplitudeUuid));
     return AmplitudeFrame.decode(Uint8List.fromList(bytes));
+  }
+
+  Future<ShadowTelemetry?> readShadow() async {
+    final id = _connectedId;
+    if (id == null || !_hasShadowChar) return null;
+    final bytes = await _ble.readCharacteristic(_char(id, _shadowUuid));
+    return ShadowTelemetry.decode(Uint8List.fromList(bytes));
   }
 
   void dispose() {

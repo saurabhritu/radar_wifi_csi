@@ -33,7 +33,11 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
+#include "sdkconfig.h"
 #include "wifi_csi.h"
+#ifdef CONFIG_VAKA_SHADOW_ENABLE
+#include "csi_shadow.h"
+#endif
 
 static const char *TAG = "ble_service";
 
@@ -52,12 +56,19 @@ static const uint8_t CONFIG_UUID128[16]   = RADAR_UUID(0x03);
 static const uint8_t CMD_UUID128[16]      = RADAR_UUID(0x04);
 static const uint8_t AMPL_UUID128[16]     = RADAR_UUID(0x05);
 static const uint8_t INFO_UUID128[16]     = RADAR_UUID(0x06);
+#ifdef CONFIG_VAKA_SHADOW_ENABLE
+static const uint8_t SHADOW_UUID128[16]   = RADAR_UUID(0x07);
+#endif
 
 /* ───────── wire sizes ───────── */
 #define TELEM_PACKET_LEN 88U
 #define CONFIG_PACKET_LEN 40U
 #define AMPL_HEADER_LEN 5U
 #define INFO_PACKET_LEN 246U
+#ifdef CONFIG_VAKA_SHADOW_ENABLE
+#define SHADOW_PACKET_LEN 36U
+#define SHADOW_PROTOCOL_VERSION 1U
+#endif
 #define AMPL_MAX_SUBCARRIERS 128U
 #define AMPL_MAX_PACKET_LEN (AMPL_HEADER_LEN + (AMPL_MAX_SUBCARRIERS * 2U))
 
@@ -108,6 +119,9 @@ static const uint8_t PROP_READ  = ESP_GATT_CHAR_PROP_BIT_READ;
 
 static uint8_t s_telem_cccd[2] = {0x00, 0x00};
 static uint8_t s_ampl_cccd[2]  = {0x00, 0x00};
+#ifdef CONFIG_VAKA_SHADOW_ENABLE
+static uint8_t s_shadow_cccd[2] = {0x00, 0x00};
+#endif
 
 enum {
     IDX_SVC,
@@ -123,6 +137,11 @@ enum {
     IDX_AMPL_CCCD,
     IDX_INFO_CHAR,
     IDX_INFO_VAL,
+#ifdef CONFIG_VAKA_SHADOW_ENABLE
+    IDX_SHADOW_CHAR,
+    IDX_SHADOW_VAL,
+    IDX_SHADOW_CCCD,
+#endif
     IDX_NB,
 };
 
@@ -195,6 +214,24 @@ static const esp_gatts_attr_db_t s_gatt_db[IDX_NB] = {
         {ESP_UUID_LEN_128, (uint8_t *)INFO_UUID128, ESP_GATT_PERM_READ,
          INFO_PACKET_LEN, 0, NULL},
     },
+#ifdef CONFIG_VAKA_SHADOW_ENABLE
+    [IDX_SHADOW_CHAR] = {
+        {ESP_GATT_AUTO_RSP},
+        {ESP_UUID_LEN_16, (uint8_t *)&CHAR_DECL_UUID, ESP_GATT_PERM_READ,
+         sizeof(uint8_t), sizeof(uint8_t), (uint8_t *)&PROP_READ_NOTIFY},
+    },
+    [IDX_SHADOW_VAL] = {
+        {ESP_GATT_RSP_BY_APP},
+        {ESP_UUID_LEN_128, (uint8_t *)SHADOW_UUID128, ESP_GATT_PERM_READ,
+         SHADOW_PACKET_LEN, 0, NULL},
+    },
+    [IDX_SHADOW_CCCD] = {
+        {ESP_GATT_AUTO_RSP},
+        {ESP_UUID_LEN_16, (uint8_t *)&CCCD_UUID,
+         ESP_GATT_PERM_READ | ESP_GATT_PERM_WRITE, sizeof(s_shadow_cccd),
+         sizeof(s_shadow_cccd), s_shadow_cccd},
+    },
+#endif
 };
 
 /* ───────── runtime state ───────── */
@@ -205,6 +242,9 @@ static uint16_t s_mtu = 23;
 static uint16_t s_ampl_seq = 0;
 static bool s_telem_notify = false;
 static bool s_ampl_notify = false;
+#ifdef CONFIG_VAKA_SHADOW_ENABLE
+static bool s_shadow_notify = false;
+#endif
 static bool s_adv_data_ready = false;
 static bool s_scan_rsp_ready = false;
 static bool s_pending_adv = false;
@@ -460,6 +500,25 @@ static uint16_t build_info_packet(uint8_t *out, const csi_status_t *st)
     return INFO_PACKET_LEN;
 }
 
+#ifdef CONFIG_VAKA_SHADOW_ENABLE
+static uint16_t build_shadow_packet(uint8_t *out, const csi_shadow_status_t *sh)
+{
+    out[0] = SHADOW_PROTOCOL_VERSION;
+    out[1] = sh->ml_state;
+    out[2] = sh->fsm_state;
+    out[3] = sh->flags;
+    put_f32(out + 4, sh->ml_confidence);
+    put_f32(out + 8, sh->doppler_breath_power);
+    put_f32(out + 12, sh->doppler_micro_power);
+    put_f32(out + 16, sh->doppler_macro_power);
+    put_f32(out + 20, sh->breathing_bpm);
+    put_f32(out + 24, sh->breath_peak_ratio);
+    put_f32(out + 28, sh->phase_var);
+    put_u32(out + 32, sh->inference_count);
+    return SHADOW_PACKET_LEN;
+}
+#endif
+
 /* ───────── notifications ───────── */
 
 static void maybe_start_adv(void)
@@ -527,6 +586,27 @@ static void notify_amplitudes(const csi_status_t *st)
                                 s_handles[IDX_AMPL_VAL], len, payload, false);
 }
 
+#ifdef CONFIG_VAKA_SHADOW_ENABLE
+static void notify_shadow(void)
+{
+    uint8_t payload[SHADOW_PACKET_LEN];
+    csi_shadow_status_t sh;
+    uint16_t len;
+
+    if (!s_shadow_notify || s_gatts_if == ESP_GATT_IF_NONE ||
+        s_conn_id == 0xFFFF) {
+        return;
+    }
+    csi_shadow_get_status(&sh);
+    len = build_shadow_packet(payload, &sh);
+    if ((uint16_t)(len + 3U) > s_mtu) {
+        return;
+    }
+    esp_ble_gatts_send_indicate(s_gatts_if, s_conn_id,
+                                s_handles[IDX_SHADOW_VAL], len, payload, false);
+}
+#endif
+
 static void notify_task(void *arg)
 {
     uint32_t tick = 0;
@@ -537,7 +617,11 @@ static void notify_task(void *arg)
 
         vTaskDelay(pdMS_TO_TICKS(100));
         if (s_gatts_if == ESP_GATT_IF_NONE || s_conn_id == 0xFFFF ||
-            (!s_telem_notify && !s_ampl_notify)) {
+            (!s_telem_notify && !s_ampl_notify
+#ifdef CONFIG_VAKA_SHADOW_ENABLE
+             && !s_shadow_notify
+#endif
+             )) {
             continue;
         }
         tick++;
@@ -548,6 +632,11 @@ static void notify_task(void *arg)
         if (s_ampl_notify && ((tick % 2U) == 0U)) {
             notify_amplitudes(&st);
         }
+#ifdef CONFIG_VAKA_SHADOW_ENABLE
+        if (s_shadow_notify && ((tick % 5U) == 0U)) {
+            notify_shadow();
+        }
+#endif
     }
 }
 
@@ -785,6 +874,13 @@ static void handle_read(esp_gatt_if_t gatts_if,
         len = build_amplitude_packet(payload, &st, budget, NULL);
     } else if (param->read.handle == s_handles[IDX_INFO_VAL]) {
         len = build_info_packet(payload, &st);
+#ifdef CONFIG_VAKA_SHADOW_ENABLE
+    } else if (param->read.handle == s_handles[IDX_SHADOW_VAL]) {
+        csi_shadow_status_t sh;
+
+        csi_shadow_get_status(&sh);
+        len = build_shadow_packet(payload, &sh);
+#endif
     } else {
         esp_gatt_rsp_t rsp;
 
@@ -837,6 +933,14 @@ static void handle_write(esp_gatt_if_t gatts_if,
             csi_engine_get_status(&st);
             notify_amplitudes(&st);
         }
+#ifdef CONFIG_VAKA_SHADOW_ENABLE
+    } else if (handle == s_handles[IDX_SHADOW_CCCD] && len == 2U) {
+        s_shadow_notify = (get_u16(value) & 0x0001U) != 0U;
+        ESP_LOGI(TAG, "Shadow notify %s", s_shadow_notify ? "on" : "off");
+        if (s_shadow_notify) {
+            notify_shadow();
+        }
+#endif
     } else if (handle == s_handles[IDX_CONFIG_VAL]) {
         response_by_app = true;
         apply_config_write(value, len);
@@ -886,6 +990,9 @@ static void gatts_cb(esp_gatts_cb_event_t event, esp_gatt_if_t gatts_if,
             s_mtu = 23;
             s_telem_notify = false;
             s_ampl_notify = false;
+#ifdef CONFIG_VAKA_SHADOW_ENABLE
+            s_shadow_notify = false;
+#endif
 
             memset(&conn_params, 0, sizeof(conn_params));
             memcpy(conn_params.bda, param->connect.remote_bda, sizeof(conn_params.bda));
@@ -903,6 +1010,9 @@ static void gatts_cb(esp_gatts_cb_event_t event, esp_gatt_if_t gatts_if,
             s_mtu = 23;
             s_telem_notify = false;
             s_ampl_notify = false;
+#ifdef CONFIG_VAKA_SHADOW_ENABLE
+            s_shadow_notify = false;
+#endif
             ESP_LOGI(TAG, "Client disconnected reason=0x%x",
                      param->disconnect.reason);
             request_adv();

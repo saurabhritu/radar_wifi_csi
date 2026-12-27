@@ -1,0 +1,21 @@
+menu "Vaka CSI Radar Configuration"
+
+    config VAKA_SHADOW_ENABLE
+        bool "Enable read-only Doppler + ML shadow engine (BLE 0007)"
+        default y
+        help
+            Runs single-antenna phase sanitization, Goertzel Doppler band analysis,
+            and shadow ML classification in a separate low-priority task alongside
+            the existing 4-state FSM. Does not alter FSM decisions or BLE v2
+            characteristics (0002-0006); exposes optional characteristic 0007.
+
+    config VAKA_RAW_LOG_INTERVAL_US
+        int "Minimum interval between serial CSI_DATA rows (us)"
+        range 10000 500000
+        default 50000
+        help
+            50000 us = 20 Hz (default, preserves existing serial bandwidth).
+            Set to 20000 us (50 Hz) when recording walking Doppler data for
+            offline STFT analysis without Nyquist aliasing above 10 Hz.
+
+endmenu

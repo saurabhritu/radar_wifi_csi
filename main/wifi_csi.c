@@ -36,7 +36,11 @@
 #include "esp_wifi.h"
 #include "lwip/inet.h"
 #include "lwip/sockets.h"
+#include "sdkconfig.h"
 #include "wifi_csi.h"
+#ifdef CONFIG_VAKA_SHADOW_ENABLE
+#include "csi_shadow.h"
+#endif
 
 /* ───────── tunables ───────── */
 #define INJECT_PERIOD_MS                 20
@@ -74,7 +78,11 @@
 #define CSI_CALIBRATION_GUARD_COOLDOWN_FRAMES 20U
 #define CSI_DISPLAY_SUBCARRIERS         CSI_MAX_SUBCARRIERS
 #define CSI_CSV_ROW_MAX               2048U
+#ifdef CONFIG_VAKA_RAW_LOG_INTERVAL_US
+#define CSI_SERIAL_LOG_MIN_INTERVAL_US ((uint64_t)CONFIG_VAKA_RAW_LOG_INTERVAL_US)
+#else
 #define CSI_SERIAL_LOG_MIN_INTERVAL_US 50000U
+#endif
 #define CSI_AP_DEFAULT_CHANNEL            6U
 #define CSI_AP_DEFAULT_BROADCAST_MS      20U
 #define CSI_AP_MAX_CLIENTS                4U
@@ -1515,6 +1523,17 @@ static void process_csi_frame(const csi_frame_t *frame)
         valid_sc,
         frame->timestamp_us,
         frame->rssi);
+#ifdef CONFIG_VAKA_SHADOW_ENABLE
+    csi_shadow_push_frame(frame->raw,
+                          frame->len,
+                          frame->first_word_invalid,
+                          frame->timestamp_us,
+                          (uint8_t)s_presence_state,
+                          s_occupancy_score,
+                          s_motion_score,
+                          s_micro_score,
+                          s_stability_score);
+#endif
     log_raw_frame_locked(frame);
 }
 
@@ -2005,6 +2024,11 @@ esp_err_t csi_engine_init(const csi_config_t *cfg)
             ESP_LOGE(TAG, "Failed to connect to AP '%s'.", cfg->ssid);
         }
 
+#ifdef CONFIG_VAKA_SHADOW_ENABLE
+        if (csi_shadow_init() != ESP_OK) {
+            ESP_LOGW(TAG, "Shadow DSP+ML failed to start; FSM unaffected");
+        }
+#endif
         if (xTaskCreate(csi_worker_task, "csi_worker", 6144, NULL, 5,
                         &s_csi_worker_task) != pdPASS) {
             return ESP_ERR_NO_MEM;

@@ -214,6 +214,15 @@ class LiveScreen extends StatelessWidget {
                 ),
               ),
               const SizedBox(height: 14),
+              _ShadowComparisonCard(
+                shadow: controller.shadow,
+                available: controller.shadowAvailable,
+                fresh: controller.shadowFresh,
+                agreementRate: controller.shadowAgreementRate,
+                sampleCount: controller.shadowSamples,
+                onResetStats: controller.resetShadowStats,
+              ),
+              const SizedBox(height: 14),
               VakaCard(
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -485,4 +494,233 @@ String _compactCount(int value) {
     return '${(value / 1000).toStringAsFixed(1)}k';
   }
   return '$value';
+}
+
+class _ShadowComparisonCard extends StatelessWidget {
+  const _ShadowComparisonCard({
+    required this.shadow,
+    required this.available,
+    required this.fresh,
+    required this.agreementRate,
+    required this.sampleCount,
+    required this.onResetStats,
+  });
+
+  final ShadowTelemetry? shadow;
+  final bool available;
+  final bool fresh;
+  final double agreementRate;
+  final int sampleCount;
+  final VoidCallback onResetStats;
+
+  @override
+  Widget build(BuildContext context) {
+    if (!available) {
+      return const VakaNotice(
+        message:
+            'Shadow Doppler/ML (BLE 0007) not advertised by this firmware. '
+            'Existing FSM telemetry works as usual.',
+        icon: Icons.compare_arrows_rounded,
+        foreground: VakaPalette.inkSoft,
+        background: VakaPalette.paperMuted,
+      );
+    }
+
+    final sh = shadow;
+    final ready = sh?.ready ?? false;
+    final trained = sh?.modelTrained ?? false;
+    final agree = sh?.statesAgree ?? false;
+
+    final maxBand = sh == null
+        ? 0.005
+        : math.max(
+            0.005,
+            math.max(
+              sh.dopplerBreathPower,
+              math.max(sh.dopplerMicroPower, sh.dopplerMacroPower),
+            ) *
+                1.25,
+          );
+
+    return VakaCard(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          Row(
+            children: <Widget>[
+              const Expanded(child: MicroLabel('FSM vs Doppler / ML (shadow)')),
+              VakaTag(
+                label: trained ? 'TRAINED RF' : 'HEURISTIC',
+                foreground: trained ? VakaPalette.pine : VakaPalette.wheat,
+                background: trained
+                    ? VakaPalette.pineWash
+                    : VakaPalette.wheatWash,
+              ),
+            ],
+          ),
+          const SizedBox(height: 12),
+          if (!ready || sh == null)
+            Text(
+              'Collecting phase/Doppler ring buffer before first shadow inference…',
+              style: Theme.of(context).textTheme.bodySmall,
+            )
+          else ...<Widget>[
+            Row(
+              children: <Widget>[
+                Expanded(
+                  child: _StatePill(
+                    caption: 'FSM (PRIMARY)',
+                    state: sh.fsmState,
+                  ),
+                ),
+                const SizedBox(width: 10),
+                Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 8,
+                    vertical: 5,
+                  ),
+                  decoration: BoxDecoration(
+                    color: agree
+                        ? VakaPalette.pineWash
+                        : VakaPalette.faluWash,
+                    borderRadius: BorderRadius.circular(999),
+                  ),
+                  child: Text(
+                    agree ? 'MATCH' : 'DIFF',
+                    style: VakaType.mono(
+                      size: 10,
+                      weight: FontWeight.w700,
+                      color: agree ? VakaPalette.pine : VakaPalette.falu,
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: _StatePill(
+                    caption:
+                        'ML (${(sh.mlConfidence * 100).toStringAsFixed(0)}%)',
+                    state: sh.mlState,
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 14),
+            Row(
+              children: <Widget>[
+                Expanded(
+                  child: MetricTile(
+                    label: 'Agreement',
+                    value: sampleCount == 0
+                        ? '—'
+                        : (agreementRate * 100).toStringAsFixed(0),
+                    unit: '% ($sampleCount)',
+                  ),
+                ),
+                const _VerticalRule(),
+                Expanded(
+                  child: MetricTile(
+                    label: 'Breathing',
+                    value: sh.breathReady && sh.breathingBpm > 0
+                        ? sh.breathingBpm.toStringAsFixed(0)
+                        : '—',
+                    unit: sh.breathReady ? 'BPM' : 'warming',
+                  ),
+                ),
+                const _VerticalRule(),
+                Expanded(
+                  child: MetricTile(
+                    label: 'Phase var',
+                    value: sh.phaseVar.toStringAsFixed(2),
+                    unit: 'rad²',
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 16),
+            const Hairline(),
+            const SizedBox(height: 14),
+            Row(
+              children: <Widget>[
+                const Expanded(child: MicroLabel('Doppler band energy')),
+                Text(
+                  fresh ? '2 Hz · #${sh.inferenceCount}' : 'HELD',
+                  style: VakaType.mono(
+                    size: 10.5,
+                    color: fresh ? VakaPalette.pine : VakaPalette.inkFaint,
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 12),
+            ScoreMeter(
+              label: 'Breathing (0.15–0.55 Hz)',
+              value: sh.dopplerBreathPower,
+              max: maxBand,
+              color: VakaPalette.pine,
+              decimals: 4,
+            ),
+            const SizedBox(height: 12),
+            ScoreMeter(
+              label: 'Micro Doppler (1–5 Hz)',
+              value: sh.dopplerMicroPower,
+              max: maxBand,
+              color: VakaPalette.wheat,
+              decimals: 4,
+            ),
+            const SizedBox(height: 12),
+            ScoreMeter(
+              label: 'Macro Doppler (6–18 Hz)',
+              value: sh.dopplerMacroPower,
+              max: maxBand,
+              color: VakaPalette.falu,
+              decimals: 4,
+            ),
+            const SizedBox(height: 10),
+            Align(
+              alignment: Alignment.centerRight,
+              child: TextButton(
+                onPressed: sampleCount > 0 ? onResetStats : null,
+                child: const Text('Reset agreement counter'),
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+}
+
+class _StatePill extends StatelessWidget {
+  const _StatePill({required this.caption, required this.state});
+
+  final String caption;
+  final PresenceState state;
+
+  @override
+  Widget build(BuildContext context) {
+    final color = presenceColor(state);
+    final wash = presenceWash(state);
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+      decoration: BoxDecoration(
+        color: wash,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: color.withValues(alpha: 0.25)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: <Widget>[
+          Text(
+            caption,
+            style: VakaType.mono(size: 9.5, color: VakaPalette.inkSoft),
+          ),
+          const SizedBox(height: 4),
+          Text(
+            state.label,
+            style: Theme.of(context).textTheme.titleSmall?.copyWith(color: color),
+          ),
+        ],
+      ),
+    );
+  }
 }

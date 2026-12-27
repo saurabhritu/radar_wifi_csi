@@ -68,6 +68,16 @@ class RadarController extends ChangeNotifier {
   InfoPacket? get info => _info;
   AmplitudeFrame? _amplitude;
   AmplitudeFrame? get amplitude => _amplitude;
+  ShadowTelemetry? _shadow;
+  ShadowTelemetry? get shadow => _shadow;
+  bool _shadowAvailable = false;
+  bool get shadowAvailable => _shadowAvailable;
+  int _shadowTotalCount = 0;
+  int _shadowAgreeCount = 0;
+  int _lastShadowInfSeen = -1;
+  int get shadowSamples => _shadowTotalCount;
+  double get shadowAgreementRate =>
+      _shadowTotalCount == 0 ? 0.0 : _shadowAgreeCount / _shadowTotalCount;
 
   final List<AmplitudeFrame> _amplitudeHistory = [];
   List<AmplitudeFrame> get amplitudeHistory =>
@@ -80,6 +90,8 @@ class RadarController extends ChangeNotifier {
   DateTime? get lastTelemetryAt => _lastTelemetryAt;
   DateTime? _lastAmplitudeAt;
   DateTime? get lastAmplitudeAt => _lastAmplitudeAt;
+  DateTime? _lastShadowAt;
+  DateTime? get lastShadowAt => _lastShadowAt;
   int _negotiatedMtu = 23;
   int get negotiatedMtu => _negotiatedMtu;
 
@@ -99,6 +111,12 @@ class RadarController extends ChangeNotifier {
 
   bool get amplitudeFresh {
     final last = _lastAmplitudeAt;
+    if (last == null) return false;
+    return DateTime.now().difference(last).inSeconds < 4;
+  }
+
+  bool get shadowFresh {
+    final last = _lastShadowAt;
     if (last == null) return false;
     return DateTime.now().difference(last).inSeconds < 4;
   }
@@ -224,10 +242,15 @@ class RadarController extends ChangeNotifier {
         _config = null;
         _info = null;
         _amplitude = null;
+        _shadow = null;
+        _shadowTotalCount = 0;
+        _shadowAgreeCount = 0;
+        _lastShadowInfSeen = -1;
         _amplitudeHistory.clear();
         _scoreHistory.clear();
         _lastTelemetryAt = null;
         _lastAmplitudeAt = null;
+        _lastShadowAt = null;
         _startTimers();
         notifyListeners();
         await _rememberDevice(device.id, device.name);
@@ -238,6 +261,12 @@ class RadarController extends ChangeNotifier {
       },
       onTelemetry: _handleTelemetry,
       onAmplitude: _handleAmplitude,
+      onShadow: _handleShadow,
+      onShadowAvailability: (available) {
+        if (_disposed) return;
+        _shadowAvailable = available;
+        notifyListeners();
+      },
       onError: (error) {
         if (_disposed) return;
         _connectTimer?.cancel();
@@ -274,6 +303,8 @@ class RadarController extends ChangeNotifier {
     _connectedId = null;
     _lastTelemetryAt = null;
     _lastAmplitudeAt = null;
+    _lastShadowAt = null;
+    _shadowAvailable = false;
     _service.disconnect();
     _errorMessage = wasConnected
         ? 'Connection to $connectedName was lost.'
@@ -295,6 +326,12 @@ class RadarController extends ChangeNotifier {
     _config = null;
     _info = null;
     _amplitude = null;
+    _shadow = null;
+    _shadowAvailable = false;
+    _shadowTotalCount = 0;
+    _shadowAgreeCount = 0;
+    _lastShadowInfSeen = -1;
+    _lastShadowAt = null;
     _amplitudeHistory.clear();
     _scoreHistory.clear();
     _errorMessage = null;
@@ -338,6 +375,16 @@ class RadarController extends ChangeNotifier {
           // Keep waiting for notifications or the next poll.
         }
       }
+      if (_shadowAvailable && !shadowFresh) {
+        try {
+          final packet = await _service.readShadow();
+          if (packet != null) {
+            _handleShadow(packet);
+          }
+        } catch (_) {
+          // Shadow characteristic is optional; ignore transient read errors.
+        }
+      }
     } catch (_) {
       // Polling errors are non-fatal; telemetry liveness shows link health.
     } finally {
@@ -371,6 +418,27 @@ class RadarController extends ChangeNotifier {
     if (_amplitudeHistory.length > 24) {
       _amplitudeHistory.removeAt(0);
     }
+    notifyListeners();
+  }
+
+  void _handleShadow(ShadowTelemetry packet) {
+    if (_disposed) return;
+    _shadow = packet;
+    _lastShadowAt = DateTime.now();
+    if (packet.ready && packet.inferenceCount != _lastShadowInfSeen) {
+      _lastShadowInfSeen = packet.inferenceCount;
+      _shadowTotalCount++;
+      if (packet.statesAgree) {
+        _shadowAgreeCount++;
+      }
+    }
+    notifyListeners();
+  }
+
+  void resetShadowStats() {
+    _shadowTotalCount = 0;
+    _shadowAgreeCount = 0;
+    _lastShadowInfSeen = -1;
     notifyListeners();
   }
 

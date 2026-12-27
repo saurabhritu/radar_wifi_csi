@@ -249,4 +249,50 @@ void main() {
       expect(longAnnotation.length, 24);
     });
   });
+
+  group('ShadowTelemetry', () {
+    test('decodes the optional 36-byte BLE 0007 payload', () {
+      final raw = Uint8List(RadarGatt.shadowLength);
+      final bd = ByteData.sublistView(raw);
+      bd.setUint8(0, RadarGatt.shadowProtocolVersion);
+      bd.setUint8(1, PresenceState.microMotion.code);
+      bd.setUint8(2, PresenceState.presence.code);
+      bd.setUint8(
+        3,
+        ShadowFlags.ready | ShadowFlags.breathReady | ShadowFlags.trained,
+      );
+      bd.setFloat32(4, 0.84, Endian.little);
+      bd.setFloat32(8, 0.012, Endian.little);
+      bd.setFloat32(12, 0.045, Endian.little);
+      bd.setFloat32(16, 0.008, Endian.little);
+      bd.setFloat32(20, 15.0, Endian.little);
+      bd.setFloat32(24, 2.4, Endian.little);
+      bd.setFloat32(28, 0.19, Endian.little);
+      bd.setUint32(32, 42, Endian.little);
+
+      final sh = ShadowTelemetry.decode(raw);
+      expect(sh.version, 1);
+      expect(sh.mlState, PresenceState.microMotion);
+      expect(sh.fsmState, PresenceState.presence);
+      expect(sh.ready, isTrue);
+      expect(sh.breathReady, isTrue);
+      expect(sh.modelTrained, isTrue);
+      expect(sh.statesAgree, isFalse);
+      expect(sh.mlConfidence, closeTo(0.84, 1e-5));
+      expect(sh.dopplerBreathPower, closeTo(0.012, 1e-5));
+      expect(sh.dopplerMicroPower, closeTo(0.045, 1e-5));
+      expect(sh.dopplerMacroPower, closeTo(0.008, 1e-5));
+      expect(sh.breathingBpm, closeTo(15.0, 1e-5));
+      expect(sh.breathPeakRatio, closeTo(2.4, 1e-5));
+      expect(sh.phaseVar, closeTo(0.19, 1e-5));
+      expect(sh.inferenceCount, 42);
+    });
+
+    test('rejects truncated shadow payloads', () {
+      expect(
+        () => ShadowTelemetry.decode(Uint8List(12)),
+        throwsA(isA<FormatException>()),
+      );
+    });
+  });
 }

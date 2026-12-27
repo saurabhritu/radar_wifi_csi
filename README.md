@@ -52,14 +52,24 @@ The repo exposes every stage of that pipeline: raw/Normalized CSI amplitudes, ba
 
 ```text
 main/
-  main.c            role, Wi-Fi credentials, tuning defaults, entry point
-  wifi_csi.c/.h     CSI capture, feature extraction, 4-state FSM, guided setup, CSV
-  ble_service.c/.h  Bluedroid BLE GATT v2 server and Wi-Fi/BLE coexistence
-mobile/             Vaka Flutter companion app (Android + iOS)
-docs/banner.png     README banner
-partitions.csv      4 MB flash layout: 3 MB factory app
-sdkconfig.defaults  Wi-Fi CSI, BLE-only Bluedroid, software coexistence
-CMakeLists.txt      ESP-IDF project definition
+  main.c                  role, Wi-Fi credentials, tuning defaults, entry point
+  wifi_csi.c/.h           CSI capture, feature extraction, 4-state FSM, guided setup, CSV
+  ble_service.c/.h        Bluedroid BLE GATT v2 server (+ optional 0007 shadow char)
+  Kconfig.projbuild       CONFIG_VAKA_SHADOW_ENABLE, CONFIG_VAKA_RAW_LOG_INTERVAL_US
+  csi_doppler.c/.h        1x1 SISO phase sanitization, resampling, Goertzel Doppler bands
+  csi_ml.c/.h             lightweight Random Forest C inference engine
+  csi_ml_model_default.h  untrained baseline heuristic tree bundle (fallback)
+  csi_shadow.c/.h         low-priority read-only FreeRTOS shadow task
+analysis/
+  doppler.py              offline phase sanitization, Doppler bands & 12-feature CSV export
+  train.py                leave-one-session-out CV vs FSM + C header exporter
+  requirements.txt        optional numpy / scikit-learn / matplotlib enhancements
+  README.md               Phase 1 workflow guide
+mobile/                   Vaka Flutter companion app (Android + iOS)
+docs/banner.png           README banner
+partitions.csv            4 MB flash layout: 3 MB factory app
+sdkconfig.defaults        Wi-Fi CSI, BLE-only Bluedroid, coexistence, shadow defaults
+CMakeLists.txt            ESP-IDF project definition
 ```
 
 ---
@@ -219,6 +229,7 @@ Independently of guided setup, the firmware computes a placement/readiness score
 | `…0004…` | Command | write | opcode + optional payload |
 | `…0005…` | Amplitudes | read, notify | `5 + 2 × count` bytes, 5 Hz notifications |
 | `…0006…` | Info | read | `246` bytes fixed ASCII / metadata |
+| `…0007…` | Shadow Doppler/ML *(optional)* | read, notify | `36` bytes, 2 Hz notifications (version `1`) |
 
 ### 5.1 Telemetry — `0002` (88 B)
 
@@ -329,6 +340,25 @@ A full read returns up to 128 subcarriers (`261` bytes). Notifications clamp `co
 
 All strings are NUL-padded fixed-width ASCII. The Flutter decoder in `mobile/lib/models/radar_schema.dart` mirrors `main/ble_service.c` and is covered by protocol tests.
 
+### 5.6 Shadow Telemetry — `0007` (36 B, read/notify, optional)
+
+Exposed when `CONFIG_VAKA_SHADOW_ENABLE=y` (default). Existing `0002`–`0006` layouts are untouched, so older apps ignore `0007` and newer apps skip it gracefully on older firmware.
+
+| Offset | Type | Field |
+| ---: | --- | --- |
+| 0 | u8 | shadow format version (`1`) |
+| 1 | u8 | shadow ML state (`0` empty, `1` presence, `2` micro-motion, `3` motion) |
+| 2 | u8 | primary FSM state snapshot at inference time |
+| 3 | u8 | flags: bit 0 `ready`, bit 1 `breath_ready`, bit 2 `model_trained`, bit 3 `states_agree` |
+| 4 | f32 | ML top-class confidence (`0.0..1.0`) |
+| 8 | f32 | Doppler breathing-band power (`0.15–0.55 Hz`) |
+| 12 | f32 | Doppler micro-motion power (`1.0–5.0 Hz`) |
+| 16 | f32 | Doppler macro-motion power (`6.0–18.0 Hz`) |
+| 20 | f32 | estimated breathing rate (BPM, `0` while warming up) |
+| 24 | f32 | breathing-band peak-to-mean ratio |
+| 28 | f32 | sanitized phase variance (`rad²`) |
+| 32 | u32 | shadow inference count |
+
 ---
 
 ## 6. Raw CSI serial logging and experiment data
@@ -368,7 +398,7 @@ The CSV groups recorded for each row are:
 The Flutter app in [`mobile/`](mobile/) uses a restrained Nordic interface (birch-paper surfaces, spruce ink, fjord actions, pine for presence, wheat for micro-motion, falu red for motion) and communicates only over the BLE GATT v2 service.
 
 - **Connect** — scans for `CSI-Radar`, shows RSSI, remembers the last radar, and requests a 247-byte MTU.
-- **Live** — state card and hand-painted state glyph, calibration progress, detection toggle, packet rate/RSSI/frame counters, relative score meters for macro-motion, micro-motion, presence occupancy and stability, a recent motion + micro-motion trace with both thresholds, CSI amplitude spectrum, and waterfall history.
+- **Live** — state card and hand-painted state glyph, calibration progress, detection toggle, packet rate/RSSI/frame counters, relative score meters for macro-motion, micro-motion, presence occupancy and stability, a recent motion + micro-motion trace with both thresholds, an optional **FSM vs Doppler / ML (shadow)** comparison card (live match/diff badge, agreement %, breathing BPM, phase variance, Doppler band meters, `HEURISTIC` vs `TRAINED RF` tag), CSI amplitude spectrum, and waterfall history.
 - **Tune** — detection, force-calibration and raw-logging switches; sliders for motion threshold/clear, micro-motion enter/clear, presence enter/clear, and notch; steppers for motion, micro-motion and clear confirm frames; baseline recalibration.
 - **Guided** — readiness summary and the five-stage manual walkthrough with per-stage sampling control, live samples/motion/micro metrics, result summary, and one-tap profile application.
 - **Device** — firmware/role/Wi-Fi/MTU details, placement readiness, guided profile, manual session annotation, and disconnect.
@@ -428,7 +458,24 @@ Both radios share the 2.4 GHz front end. The build enables:
 
 ---
 
-## 9. Limitations and responsible use
+## 9. Shadow Doppler + ML pipeline (Phases 1–3)
+
+Vaka includes a strictly additive **Phase/Doppler + ML shadow pipeline** to benchmark against the primary four-state FSM without altering FSM decisions:
+
+1. **Offline sidecar (`analysis/`)** — zero external dependencies (Python 3.9+ stdlib; optional `scikit-learn` and `matplotlib` in `analysis/requirements.txt`). Parses `CSI_DATA` CSV logs, performs single-antenna (1×1 SISO) phase sanitization (unwrap + OLS linear slope/offset removal across stable subcarriers), uniform timestamp resampling, and Hann-windowed Goertzel Doppler band extraction (`0.15–0.55 Hz` breathing, `1–5 Hz` micro, `6–18 Hz` macro):
+   ```bash
+   python3 analysis/doppler.py session1.csv session2.csv --out-csv analysis/features.csv
+   python3 analysis/train.py session1.csv session2.csv \
+     --out-report analysis/report.json \
+     --export-header main/csi_ml_model_generated.h
+   ```
+   By default `CONFIG_VAKA_RAW_LOG_INTERVAL_US=50000` (20 Hz, Nyquist 10 Hz), which resolves breathing and micro-motion; set it to `20000` (50 Hz) in `menuconfig` for unaliased walking Doppler logs.
+2. **On-device shadow engine (`main/csi_doppler.c`, `main/csi_ml.c`, `main/csi_shadow.c`)** — runs in a priority-2 FreeRTOS task fed by a non-blocking queue (`CONFIG_VAKA_SHADOW_ENABLE=y`). Inference executes at ~2 Hz using dual-timescale buffers (96-frame fast Doppler + 256-sample 10 Hz slow buffer for ~25.6 s breathing resolution). `main/csi_ml.c` automatically switches to `main/csi_ml_model_generated.h` via `__has_include` once exported; otherwise it runs the untrained `default_heuristic` tree bundle (`model_trained=0`).
+3. **Non-breaking BLE `0007` + Live comparison card** — streams side-by-side FSM vs. ML state, confidence, agreement rate, breathing BPM, phase variance, and Doppler band power without changing BLE `0002`–`0006`.
+
+---
+
+## 10. Limitations and responsible use
 
 - **Presence taxonomy, not identification.** Vaka detects activity conditions; it does not count people reliably, identify individuals, or reconstruct gestures. Micro-motion is a relative band-energy score, not Doppler-resolved motion tracking.
 - **Environment sensitivity.** Multipath geometry, furniture, board placement, channel changes and nearby moving objects (fans, doors, curtains) affect the field. Recalibrate and re-run guided setup after material changes.
@@ -439,11 +486,12 @@ Both radios share the 2.4 GHz front end. The build enables:
 
 ---
 
-## 10. Status
+## 11. Status
 
 | Component | State |
 | --- | --- |
-| Firmware (`esp32s3`, ESP-IDF v6.0) | builds cleanly; protocol v2 / firmware `1.2.0`; four-state engine + micro-motion telemetry and config |
-| BLE GATT service | telemetry 88 B, config 40 B, amplitudes, info, commands; Wi-Fi/BLE coexistence |
-| Flutter app (`mobile/`) | `flutter analyze` clean; schema and widget tests pass; five-stage guided setup |
-| Serial logging | `CSI_DATA_HEADER` + `CSI_DATA` rows with micro-motion fields and raw IQ vector |
+| Firmware (`esp32s3`, ESP-IDF v6.0) | protocol v2 / firmware `1.2.0`; 4-state FSM + read-only Doppler/ML shadow engine (`CONFIG_VAKA_SHADOW_ENABLE`) |
+| Offline pipeline (`analysis/`) | pure-Python Doppler/phase extraction, leave-one-session-out RF CV vs FSM, and C header export |
+| BLE GATT service | `0002`–`0006` unchanged + optional `0007` shadow telemetry (`36 B`, 16/32 GATT attrs) |
+| Flutter app (`mobile/`) | schema/widget tests + optional `0007` FSM vs Doppler/ML side-by-side comparison card |
+| Serial logging | `CSI_DATA_HEADER` + `CSI_DATA` rows with micro-motion fields and raw IQ vector (`CONFIG_VAKA_RAW_LOG_INTERVAL_US`) |

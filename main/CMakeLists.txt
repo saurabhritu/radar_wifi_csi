@@ -3,6 +3,9 @@ idf_component_register(
         "main.c"
         "wifi_csi.c"
         "ble_service.c"
+        "csi_doppler.c"
+        "csi_ml.c"
+        "csi_shadow.c"
     INCLUDE_DIRS
         "."
     REQUIRES

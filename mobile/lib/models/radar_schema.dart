@@ -9,12 +9,15 @@ class RadarGatt {
   static const String command = '8f5a0004-3c7e-4b2d-9e61-4a7c8d2f1b00';
   static const String amplitudes = '8f5a0005-3c7e-4b2d-9e61-4a7c8d2f1b00';
   static const String info = '8f5a0006-3c7e-4b2d-9e61-4a7c8d2f1b00';
+  static const String shadow = '8f5a0007-3c7e-4b2d-9e61-4a7c8d2f1b00';
 
   static const int protocolVersion = 2;
   static const int telemetryLength = 88;
   static const int configLength = 40;
   static const int infoLength = 246;
   static const int amplitudeHeaderLength = 5;
+  static const int shadowProtocolVersion = 1;
+  static const int shadowLength = 36;
 }
 
 class TelemetryFlags {
@@ -32,6 +35,13 @@ class ConfigFlags {
   static const int detectionEnabled = 1 << 0;
   static const int rawLogging = 1 << 1;
   static const int forceCalibration = 1 << 2;
+}
+
+class ShadowFlags {
+  static const int ready = 1 << 0;
+  static const int breathReady = 1 << 1;
+  static const int trained = 1 << 2;
+  static const int agree = 1 << 3;
 }
 
 enum PresenceState {
@@ -458,6 +468,66 @@ class InfoPacket {
       guidedProfileMode: _fixedAscii(raw, 190, 16),
       guidedResult: _fixedAscii(raw, 206, 16),
       manualAnnotation: _fixedAscii(raw, 222, 24),
+    );
+  }
+}
+
+/// Optional read-only Doppler + ML shadow telemetry from GATT `0007` (36 B).
+class ShadowTelemetry {
+  const ShadowTelemetry({
+    required this.version,
+    required this.mlState,
+    required this.fsmState,
+    required this.flags,
+    required this.mlConfidence,
+    required this.dopplerBreathPower,
+    required this.dopplerMicroPower,
+    required this.dopplerMacroPower,
+    required this.breathingBpm,
+    required this.breathPeakRatio,
+    required this.phaseVar,
+    required this.inferenceCount,
+  });
+
+  final int version;
+  final PresenceState mlState;
+  final PresenceState fsmState;
+  final int flags;
+  final double mlConfidence;
+  final double dopplerBreathPower;
+  final double dopplerMicroPower;
+  final double dopplerMacroPower;
+  final double breathingBpm;
+  final double breathPeakRatio;
+  final double phaseVar;
+  final int inferenceCount;
+
+  bool hasFlag(int flag) => (flags & flag) != 0;
+  bool get ready => hasFlag(ShadowFlags.ready);
+  bool get breathReady => hasFlag(ShadowFlags.breathReady);
+  bool get modelTrained => hasFlag(ShadowFlags.trained);
+  bool get statesAgree => hasFlag(ShadowFlags.agree);
+
+  factory ShadowTelemetry.decode(Uint8List raw) {
+    if (raw.length < RadarGatt.shadowLength) {
+      throw FormatException(
+        'Shadow needs ${RadarGatt.shadowLength} B, got ${raw.length}',
+      );
+    }
+    final bd = ByteData.sublistView(raw);
+    return ShadowTelemetry(
+      version: bd.getUint8(0),
+      mlState: PresenceState.fromCode(bd.getUint8(1)),
+      fsmState: PresenceState.fromCode(bd.getUint8(2)),
+      flags: bd.getUint8(3),
+      mlConfidence: bd.getFloat32(4, Endian.little),
+      dopplerBreathPower: bd.getFloat32(8, Endian.little),
+      dopplerMicroPower: bd.getFloat32(12, Endian.little),
+      dopplerMacroPower: bd.getFloat32(16, Endian.little),
+      breathingBpm: bd.getFloat32(20, Endian.little),
+      breathPeakRatio: bd.getFloat32(24, Endian.little),
+      phaseVar: bd.getFloat32(28, Endian.little),
+      inferenceCount: bd.getUint32(32, Endian.little),
     );
   }
 }

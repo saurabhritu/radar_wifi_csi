@@ -19,6 +19,7 @@
 #include <unistd.h>
 
 #include "esp_log.h"
+#include "esp_mac.h"
 #include "esp_system.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -202,7 +203,8 @@ static int tcp_connect(const char *host, uint16_t port)
     }
     sock = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
     if (sock >= 0) {
-        struct timeval tv = { .tv_sec = 0, .tv_usec = 80000 };
+        /* Generous timeout for internet broker TCP handshake & CONNACK */
+        struct timeval tv = { .tv_sec = 5, .tv_usec = 0 };
         setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
         setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
         if (connect(sock, res->ai_addr, res->ai_addrlen) != 0) {
@@ -437,16 +439,29 @@ static void mqtt_task(void *arg)
                 vTaskDelay(pdMS_TO_TICKS(2000));
                 continue;
             }
-            if (!mqtt_connect(sock, "vaka-esp32s3") ||
+            char client_id[32];
+            uint8_t mac[6] = { 0 };
+            (void)esp_efuse_mac_get_default(mac);
+            snprintf(client_id, sizeof(client_id), "vaka-%02x%02x%02x",
+                     mac[3], mac[4], mac[5]);
+
+            if (!mqtt_connect(sock, client_id) ||
                 !mqtt_subscribe(sock, cmd_topic, 1U)) {
+                ESP_LOGW(TAG, "MQTT handshake failed with %s:%u (cid=%s)",
+                         cfg.host, (unsigned)cfg.port, client_id);
                 close(sock);
                 sock = -1;
                 vTaskDelay(pdMS_TO_TICKS(2000));
                 continue;
             }
+            /* Drop recv timeout for non-blocking command polling in the loop */
+            {
+                struct timeval poll_tv = { .tv_sec = 0, .tv_usec = 80000 };
+                setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &poll_tv, sizeof(poll_tv));
+            }
             ping_acc_ms = 0;
-            ESP_LOGI(TAG, "Connected to MQTT broker %s:%u; subscribed %s",
-                     cfg.host, (unsigned)cfg.port, cmd_topic);
+            ESP_LOGI(TAG, "Connected to MQTT broker %s:%u (cid=%s); subscribed %s",
+                     cfg.host, (unsigned)cfg.port, client_id, cmd_topic);
         }
 
         drain_incoming(sock);

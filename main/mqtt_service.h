@@ -6,8 +6,9 @@
 #include "esp_err.h"
 
 typedef enum {
-    VAKA_TRANSPORT_BLE  = 0,
-    VAKA_TRANSPORT_MQTT = 1,
+    VAKA_TRANSPORT_BLE      = 0, /* BLE only (default)                           */
+    VAKA_TRANSPORT_MQTT     = 1, /* MQTT only, BLE OFF (recommended for data)    */
+    VAKA_TRANSPORT_BLE_MQTT = 2, /* Both BLE + MQTT (tuning; turn BLE off later) */
 } vaka_transport_mode_t;
 
 typedef struct {

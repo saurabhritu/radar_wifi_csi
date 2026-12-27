@@ -269,6 +269,7 @@ void main() {
       expect(utf8.decode(mqtt.sublist(17, 21)), 'vaka');
       expect(mqtt[21], 1);
       expect(RadarCommands.transport(true), <int>[0x10, 1]);
+      expect(RadarCommands.transportMode(2), <int>[0x10, 2]);
     });
   });
 

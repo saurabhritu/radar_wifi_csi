@@ -51,8 +51,23 @@ vaka_transport_mode_t vaka_transport_load_mode(void)
         (void)nvs_get_u8(nvs, "transport", &mode);
         nvs_close(nvs);
     }
-    return (mode == (uint8_t)VAKA_TRANSPORT_MQTT) ? VAKA_TRANSPORT_MQTT
-                                                  : VAKA_TRANSPORT_BLE;
+    if (mode > (uint8_t)VAKA_TRANSPORT_BLE_MQTT) {
+        mode = (uint8_t)VAKA_TRANSPORT_BLE;
+    }
+    return (vaka_transport_mode_t)mode;
+}
+
+static const char *transport_mode_name(vaka_transport_mode_t mode)
+{
+    switch (mode) {
+    case VAKA_TRANSPORT_MQTT:
+        return "mqtt_only";
+    case VAKA_TRANSPORT_BLE_MQTT:
+        return "ble_and_mqtt";
+    case VAKA_TRANSPORT_BLE:
+    default:
+        return "ble_only";
+    }
 }
 
 esp_err_t vaka_transport_save_mode(vaka_transport_mode_t mode)
@@ -69,8 +84,7 @@ esp_err_t vaka_transport_save_mode(vaka_transport_mode_t mode)
         err = nvs_commit(nvs);
     }
     nvs_close(nvs);
-    ESP_LOGI(TAG, "Saved transport mode: %s",
-             mode == VAKA_TRANSPORT_MQTT ? "mqtt" : "ble");
+    ESP_LOGI(TAG, "Saved transport mode: %s", transport_mode_name(mode));
     return err;
 }
 
@@ -281,6 +295,14 @@ static void handle_cmd_payload(const char *cmd)
         (void)vaka_transport_save_mode(VAKA_TRANSPORT_BLE);
         vTaskDelay(pdMS_TO_TICKS(200));
         esp_restart();
+    } else if (strcmp(cmd, "transport:mqtt") == 0) {
+        (void)vaka_transport_save_mode(VAKA_TRANSPORT_MQTT);
+        vTaskDelay(pdMS_TO_TICKS(200));
+        esp_restart();
+    } else if (strcmp(cmd, "transport:both") == 0) {
+        (void)vaka_transport_save_mode(VAKA_TRANSPORT_BLE_MQTT);
+        vTaskDelay(pdMS_TO_TICKS(200));
+        esp_restart();
     } else if (strcmp(cmd, "role:ap") == 0) {
         (void)csi_engine_set_wifi_role(CSI_WIFI_ROLE_DEDICATED_AP);
         vTaskDelay(pdMS_TO_TICKS(200));
@@ -361,6 +383,7 @@ static void mqtt_task(void *arg)
     snprintf(telem_topic, sizeof(telem_topic), "%s/telemetry", cfg.topic_prefix);
     snprintf(cmd_topic, sizeof(cmd_topic), "%s/cmd", cfg.topic_prefix);
 
+    vaka_transport_mode_t mode = vaka_transport_load_mode();
     if (cfg.host[0] == '\0') {
         ESP_LOGW(TAG, "No MQTT broker configured; reverting to BLE mode.");
         (void)vaka_transport_save_mode(VAKA_TRANSPORT_BLE);
@@ -368,8 +391,13 @@ static void mqtt_task(void *arg)
         esp_restart();
     }
 
-    ESP_LOGI(TAG, "MQTT-only mode active (BLE disabled). Broker=%s:%u prefix=%s",
-             cfg.host, (unsigned)cfg.port, cfg.topic_prefix);
+    if (mode == VAKA_TRANSPORT_BLE_MQTT) {
+        ESP_LOGW(TAG, "BLE + MQTT simultaneous mode active (for tuning/config). "
+                      "Recommended: switch to MQTT-only (BLE OFF) during data collection.");
+    } else {
+        ESP_LOGI(TAG, "MQTT-only mode active (BLE disabled for clean CSI). Broker=%s:%u prefix=%s",
+                 cfg.host, (unsigned)cfg.port, cfg.topic_prefix);
+    }
 
     while (1) {
         csi_status_t st;
@@ -380,12 +408,14 @@ static void mqtt_task(void *arg)
                 close(sock);
                 sock = -1;
             }
-            wifi_wait_ms += 1000U;
-            if (wifi_wait_ms >= MQTT_WIFI_FALLBACK_MS) {
-                ESP_LOGW(TAG, "Wi-Fi unavailable for 60s in MQTT mode; reverting to BLE.");
-                (void)vaka_transport_save_mode(VAKA_TRANSPORT_BLE);
-                vTaskDelay(pdMS_TO_TICKS(300));
-                esp_restart();
+            if (mode == VAKA_TRANSPORT_MQTT) {
+                wifi_wait_ms += 1000U;
+                if (wifi_wait_ms >= MQTT_WIFI_FALLBACK_MS) {
+                    ESP_LOGW(TAG, "Wi-Fi unavailable for 60s in MQTT-only mode; reverting to BLE.");
+                    (void)vaka_transport_save_mode(VAKA_TRANSPORT_BLE);
+                    vTaskDelay(pdMS_TO_TICKS(300));
+                    esp_restart();
+                }
             }
             vTaskDelay(pdMS_TO_TICKS(1000));
             continue;

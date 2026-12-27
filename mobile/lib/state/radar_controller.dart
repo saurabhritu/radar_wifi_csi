@@ -623,6 +623,7 @@ class RadarController extends ChangeNotifier {
     int port = 1883,
     String topicPrefix = 'vaka',
     bool switchToMqtt = true,
+    int? targetMode,
   }) async {
     final cleanHost = host.trim();
     if (cleanHost.isEmpty) return;
@@ -632,6 +633,7 @@ class RadarController extends ChangeNotifier {
         port: port,
         topicPrefix: topicPrefix,
         switchToMqtt: switchToMqtt,
+        targetMode: targetMode,
       ),
     );
   }

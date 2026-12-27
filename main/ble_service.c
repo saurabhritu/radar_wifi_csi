@@ -886,14 +886,17 @@ static esp_gatt_status_t apply_command(const uint8_t *data, uint16_t len)
         if (vaka_mqtt_save_config(&cfg) != ESP_OK) {
             return ESP_GATT_INTERNAL_ERROR;
         }
-        if (switch_now != 0U) {
+        if (switch_now == 1U) {
             (void)vaka_transport_save_mode(VAKA_TRANSPORT_MQTT);
+            schedule_reboot_ms(600U);
+        } else if (switch_now == 2U) {
+            (void)vaka_transport_save_mode(VAKA_TRANSPORT_BLE_MQTT);
             schedule_reboot_ms(600U);
         }
         break;
     }
     case CMD_SET_TRANSPORT: {
-        if (len < 2U || data[1] > (uint8_t)VAKA_TRANSPORT_MQTT) {
+        if (len < 2U || data[1] > (uint8_t)VAKA_TRANSPORT_BLE_MQTT) {
             return ESP_GATT_INVALID_ATTR_LEN;
         }
         if (vaka_transport_save_mode((vaka_transport_mode_t)data[1]) != ESP_OK) {

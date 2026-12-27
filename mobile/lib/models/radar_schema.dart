@@ -595,12 +595,14 @@ class RadarCommands {
   static Uint8List wifiRole(WifiRole role) =>
       Uint8List.fromList([opSetWifiRole, role.code]);
 
-  /// Build `[0x0F][hostLen][host][portLe16][prefixLen][prefix][switchNow]`.
+  /// Build `[0x0F][hostLen][host][portLe16][prefixLen][prefix][mode]`.
+  /// `mode`: `0` = save only, `1` = MQTT only (BLE off), `2` = BLE + MQTT.
   static Uint8List mqttConfig({
     required String host,
     int port = 1883,
     String topicPrefix = 'vaka',
     bool switchToMqtt = true,
+    int? targetMode,
   }) {
     final hostBytes = utf8.encode(host.trim());
     final prefixBytes = utf8.encode(
@@ -619,11 +621,14 @@ class RadarCommands {
     out[pos++] = pLen;
     out.setRange(pos, pos + pLen, prefixBytes);
     pos += pLen;
-    out[pos] = switchToMqtt ? 1 : 0;
+    out[pos] = targetMode ?? (switchToMqtt ? 1 : 0);
     return out;
   }
 
-  /// Build `[0x10][mode]` payload (0 = BLE, 1 = MQTT).
+  /// Build `[0x10][mode]` payload (`0` = BLE, `1` = MQTT only, `2` = BLE + MQTT).
   static Uint8List transport(bool mqttMode) =>
       Uint8List.fromList([opSetTransport, mqttMode ? 1 : 0]);
+
+  static Uint8List transportMode(int mode) =>
+      Uint8List.fromList([opSetTransport, mode.clamp(0, 2)]);
 }

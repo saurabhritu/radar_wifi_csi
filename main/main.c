@@ -71,12 +71,20 @@ void app_main(void) {
   };
   ESP_ERROR_CHECK(csi_engine_init(&csi_cfg));
 
-  /* ── 3. Start EITHER BLE OR MQTT (mutually exclusive — never both) ── */
-  if (vaka_transport_load_mode() == VAKA_TRANSPORT_MQTT) {
-    ESP_LOGI(TAG, "Transport mode: MQTT-only (BLE disabled for clean CSI).");
-    ESP_ERROR_CHECK(vaka_mqtt_service_start());
-  } else {
-    ESP_LOGI(TAG, "Transport mode: BLE (%s).", RADAR_BLE_DEVICE_NAME);
-    ESP_ERROR_CHECK(ble_service_start());
+  /* ── 3. Start BLE, MQTT-only (recommended for data), or both ── */
+  {
+    const vaka_transport_mode_t mode = vaka_transport_load_mode();
+    if (mode == VAKA_TRANSPORT_MQTT) {
+      ESP_LOGI(TAG, "Transport mode: MQTT-only (BLE disabled for clean CSI).");
+      ESP_ERROR_CHECK(vaka_mqtt_service_start());
+    } else if (mode == VAKA_TRANSPORT_BLE_MQTT) {
+      ESP_LOGW(TAG, "Transport mode: BLE + MQTT simultaneous (tuning/config). "
+                    "Turn BLE off (MQTT-only) when collecting CSI datasets.");
+      ESP_ERROR_CHECK(ble_service_start());
+      ESP_ERROR_CHECK(vaka_mqtt_service_start());
+    } else {
+      ESP_LOGI(TAG, "Transport mode: BLE (%s).", RADAR_BLE_DEVICE_NAME);
+      ESP_ERROR_CHECK(ble_service_start());
+    }
   }
 }

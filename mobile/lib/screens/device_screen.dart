@@ -57,7 +57,7 @@ class _DeviceScreenState extends State<DeviceScreen> {
     super.dispose();
   }
 
-  Future<void> _saveMqttAndSwitch() async {
+  Future<void> _saveMqttAndSwitch({required int targetMode}) async {
     final host = _mqttHostController.text.trim();
     final port = int.tryParse(_mqttPortController.text.trim()) ?? 1883;
     final prefix = _mqttPrefixController.text.trim();
@@ -78,19 +78,17 @@ class _DeviceScreenState extends State<DeviceScreen> {
       host: host,
       port: port,
       topicPrefix: prefix.isEmpty ? 'vaka' : prefix,
-      switchToMqtt: true,
+      targetMode: targetMode,
     );
     if (mounted) {
       setState(() => _savingMqtt = false);
+      final msg = targetMode == 2
+          ? 'BLE + MQTT enabled ($host:$port). Turn BLE off for clean data collection.'
+          : 'MQTT-only enabled ($host:$port). BLE will turn off on reboot.';
       ScaffoldMessenger.of(context)
         ..hideCurrentSnackBar()
         ..showSnackBar(
-          SnackBar(
-            content: Text(
-              'Switching to MQTT ($host:$port). BLE will turn off on reboot.',
-            ),
-            duration: const Duration(seconds: 4),
-          ),
+          SnackBar(content: Text(msg), duration: const Duration(seconds: 4)),
         );
     }
   }
@@ -505,7 +503,7 @@ class _DeviceScreenState extends State<DeviceScreen> {
                           ),
                         ),
                         const VakaTag(
-                          label: 'BLE OFF',
+                          label: 'FLEXIBLE',
                           foreground: VakaPalette.fjord,
                           background: VakaPalette.fjordWash,
                         ),
@@ -513,9 +511,10 @@ class _DeviceScreenState extends State<DeviceScreen> {
                     ),
                     const SizedBox(height: 6),
                     Text(
-                      'Runs MQTT 3.1.1 over Wi-Fi with BLE completely disabled '
-                      'for clean CSI capture. Send "transport:ble" to '
-                      '<prefix>/cmd (or wait 60s without Wi-Fi) to return to BLE.',
+                      'Use BLE + MQTT together for threshold tuning, or '
+                      'MQTT only (BLE off) for clean CSI data collection '
+                      '(recommended). Send "transport:ble" to <prefix>/cmd '
+                      'to return to BLE.',
                       style: Theme.of(context).textTheme.bodySmall,
                     ),
                     const SizedBox(height: 12),
@@ -551,11 +550,19 @@ class _DeviceScreenState extends State<DeviceScreen> {
                     ),
                     const SizedBox(height: 14),
                     VakaPrimaryButton(
-                      label: 'Switch to MQTT',
+                      label: 'MQTT only',
                       icon: Icons.hub_rounded,
                       loading: _savingMqtt,
-                      onPressed:
-                          controller.isConnected ? _saveMqttAndSwitch : null,
+                      onPressed: controller.isConnected
+                          ? () => _saveMqttAndSwitch(targetMode: 1)
+                          : null,
+                    ),
+                    const SizedBox(height: 8),
+                    OutlinedButton(
+                      onPressed: controller.isConnected && !_savingMqtt
+                          ? () => _saveMqttAndSwitch(targetMode: 2)
+                          : null,
+                      child: const Text('BLE + MQTT'),
                     ),
                   ],
                 ),

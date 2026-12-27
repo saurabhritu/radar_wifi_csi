@@ -618,6 +618,24 @@ class RadarController extends ChangeNotifier {
     await _sendCommand(RadarCommands.wifiRole(role));
   }
 
+  Future<void> configureMqtt({
+    required String host,
+    int port = 1883,
+    String topicPrefix = 'vaka',
+    bool switchToMqtt = true,
+  }) async {
+    final cleanHost = host.trim();
+    if (cleanHost.isEmpty) return;
+    await _sendCommand(
+      RadarCommands.mqttConfig(
+        host: cleanHost,
+        port: port,
+        topicPrefix: topicPrefix,
+        switchToMqtt: switchToMqtt,
+      ),
+    );
+  }
+
   void startCsvRecording() {
     _csvRecording = true;
     notifyListeners();

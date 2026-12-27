@@ -21,8 +21,12 @@ class _DeviceScreenState extends State<DeviceScreen> {
   late final FocusNode _annotationFocus;
   late final TextEditingController _ssidController;
   late final TextEditingController _passController;
+  late final TextEditingController _mqttHostController;
+  late final TextEditingController _mqttPortController;
+  late final TextEditingController _mqttPrefixController;
   bool _obscurePass = true;
   bool _savingWifi = false;
+  bool _savingMqtt = false;
   String _lastAnnotation = '';
 
   @override
@@ -32,6 +36,9 @@ class _DeviceScreenState extends State<DeviceScreen> {
     _annotationFocus = FocusNode();
     _ssidController = TextEditingController();
     _passController = TextEditingController();
+    _mqttHostController = TextEditingController();
+    _mqttPortController = TextEditingController(text: '1883');
+    _mqttPrefixController = TextEditingController(text: 'vaka');
     _lastAnnotation = widget.controller.info?.manualAnnotation ?? '';
     _annotationController.text = _lastAnnotation;
     widget.controller.addListener(_syncAnnotation);
@@ -44,7 +51,48 @@ class _DeviceScreenState extends State<DeviceScreen> {
     _annotationFocus.dispose();
     _ssidController.dispose();
     _passController.dispose();
+    _mqttHostController.dispose();
+    _mqttPortController.dispose();
+    _mqttPrefixController.dispose();
     super.dispose();
+  }
+
+  Future<void> _saveMqttAndSwitch() async {
+    final host = _mqttHostController.text.trim();
+    final port = int.tryParse(_mqttPortController.text.trim()) ?? 1883;
+    final prefix = _mqttPrefixController.text.trim();
+    if (host.isEmpty) {
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(
+          const SnackBar(
+            content: Text('Enter your MQTT broker IP or hostname.'),
+            duration: Duration(seconds: 2),
+          ),
+        );
+      return;
+    }
+    FocusScope.of(context).unfocus();
+    setState(() => _savingMqtt = true);
+    await widget.controller.configureMqtt(
+      host: host,
+      port: port,
+      topicPrefix: prefix.isEmpty ? 'vaka' : prefix,
+      switchToMqtt: true,
+    );
+    if (mounted) {
+      setState(() => _savingMqtt = false);
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(
+          SnackBar(
+            content: Text(
+              'Switching to MQTT ($host:$port). BLE will turn off on reboot.',
+            ),
+            duration: const Duration(seconds: 4),
+          ),
+        );
+    }
   }
 
   Future<void> _saveWifi() async {
@@ -322,7 +370,7 @@ class _DeviceScreenState extends State<DeviceScreen> {
                                     info?.wifiRole != WifiRole.sensorSta
                                 ? () => _switchRole(WifiRole.sensorSta)
                                 : null,
-                            child: const Text('Sensor STA'),
+                            child: const Text('STA', overflow: TextOverflow.ellipsis),
                           ),
                         ),
                         const SizedBox(width: 10),
@@ -332,7 +380,7 @@ class _DeviceScreenState extends State<DeviceScreen> {
                                     info?.wifiRole != WifiRole.dedicatedAp
                                 ? () => _switchRole(WifiRole.dedicatedAp)
                                 : null,
-                            child: const Text('Dedicated AP'),
+                            child: const Text('AP', overflow: TextOverflow.ellipsis),
                           ),
                         ),
                       ],
@@ -349,7 +397,7 @@ class _DeviceScreenState extends State<DeviceScreen> {
                       children: <Widget>[
                         Expanded(
                           child: Text(
-                            'CSV session logger',
+                            'CSV logger',
                             style: Theme.of(context).textTheme.titleLarge,
                           ),
                         ),
@@ -372,6 +420,30 @@ class _DeviceScreenState extends State<DeviceScreen> {
                       'Doppler/ML output on-phone (zero extra BLE traffic). '
                       'Use USB serial for raw IQ vectors.',
                       style: Theme.of(context).textTheme.bodySmall,
+                    ),
+                    const SizedBox(height: 10),
+                    const MicroLabel('Quick ground-truth label'),
+                    const SizedBox(height: 8),
+                    Wrap(
+                      spacing: 6,
+                      runSpacing: 6,
+                      children: <String>[
+                        'empty',
+                        'presence',
+                        'typing',
+                        'walking',
+                        'breathing',
+                        'fan',
+                      ]
+                          .map(
+                            (label) => ActionChip(
+                              label: Text(label),
+                              onPressed: controller.isConnected
+                                  ? () => controller.setAnnotation(label)
+                                  : null,
+                            ),
+                          )
+                          .toList(),
                     ),
                     const SizedBox(height: 12),
                     Row(
@@ -396,7 +468,7 @@ class _DeviceScreenState extends State<DeviceScreen> {
                           child: OutlinedButton(
                             onPressed:
                                 controller.csvRowCount > 0 ? _saveCsv : null,
-                            child: const Text('Save CSV'),
+                            child: const Text('Save'),
                           ),
                         ),
                         const SizedBox(width: 8),
@@ -404,7 +476,7 @@ class _DeviceScreenState extends State<DeviceScreen> {
                           child: OutlinedButton(
                             onPressed:
                                 controller.csvRowCount > 0 ? _copyCsv : null,
-                            child: const Text('Copy CSV'),
+                            child: const Text('Copy'),
                           ),
                         ),
                         const SizedBox(width: 8),
@@ -415,6 +487,75 @@ class _DeviceScreenState extends State<DeviceScreen> {
                           child: const Text('Clear'),
                         ),
                       ],
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 14),
+              VakaCard(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: <Widget>[
+                    Row(
+                      children: <Widget>[
+                        Expanded(
+                          child: Text(
+                            'MQTT mode',
+                            style: Theme.of(context).textTheme.titleLarge,
+                          ),
+                        ),
+                        const VakaTag(
+                          label: 'BLE OFF',
+                          foreground: VakaPalette.fjord,
+                          background: VakaPalette.fjordWash,
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 6),
+                    Text(
+                      'Runs MQTT 3.1.1 over Wi-Fi with BLE completely disabled '
+                      'for clean CSI capture. Send "transport:ble" to '
+                      '<prefix>/cmd (or wait 60s without Wi-Fi) to return to BLE.',
+                      style: Theme.of(context).textTheme.bodySmall,
+                    ),
+                    const SizedBox(height: 12),
+                    TextField(
+                      controller: _mqttHostController,
+                      textInputAction: TextInputAction.next,
+                      decoration: const InputDecoration(
+                        labelText: 'Broker host / IP',
+                        hintText: '192.168.1.50',
+                      ),
+                    ),
+                    const SizedBox(height: 10),
+                    Row(
+                      children: <Widget>[
+                        Expanded(
+                          child: TextField(
+                            controller: _mqttPortController,
+                            keyboardType: TextInputType.number,
+                            decoration: const InputDecoration(labelText: 'Port'),
+                          ),
+                        ),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          flex: 2,
+                          child: TextField(
+                            controller: _mqttPrefixController,
+                            decoration: const InputDecoration(
+                              labelText: 'Topic prefix',
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 14),
+                    VakaPrimaryButton(
+                      label: 'Switch to MQTT',
+                      icon: Icons.hub_rounded,
+                      loading: _savingMqtt,
+                      onPressed:
+                          controller.isConnected ? _saveMqttAndSwitch : null,
                     ),
                   ],
                 ),

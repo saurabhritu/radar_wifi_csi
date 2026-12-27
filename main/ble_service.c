@@ -36,6 +36,7 @@
 
 #include "sdkconfig.h"
 #include "wifi_csi.h"
+#include "mqtt_service.h"
 #ifdef CONFIG_VAKA_SHADOW_ENABLE
 #include "csi_shadow.h"
 #endif
@@ -91,6 +92,8 @@ enum {
     CMD_SET_MOTION_THRESHOLD = 0x0C,
     CMD_SET_WIFI_CREDS = 0x0D,
     CMD_SET_WIFI_ROLE = 0x0E,
+    CMD_SET_MQTT_CONFIG = 0x0F,
+    CMD_SET_TRANSPORT = 0x10,
 };
 
 /* Config flags. */
@@ -189,7 +192,7 @@ static const esp_gatts_attr_db_t s_gatt_db[IDX_NB] = {
     [IDX_CMD_VAL] = {
         {ESP_GATT_RSP_BY_APP},
         {ESP_UUID_LEN_128, (uint8_t *)CMD_UUID128, ESP_GATT_PERM_WRITE,
-         100U, 0, NULL},
+         128U, 0, NULL},
     },
     [IDX_AMPL_CHAR] = {
         {ESP_GATT_AUTO_RSP},
@@ -841,6 +844,59 @@ static esp_gatt_status_t apply_command(const uint8_t *data, uint16_t len)
         }
         role = (csi_wifi_role_t)data[1];
         if (csi_engine_set_wifi_role(role) != ESP_OK) {
+            return ESP_GATT_INTERNAL_ERROR;
+        }
+        schedule_reboot_ms(600U);
+        break;
+    }
+    case CMD_SET_MQTT_CONFIG: {
+        vaka_mqtt_config_t cfg;
+        uint8_t host_len;
+        uint8_t prefix_len;
+        uint8_t switch_now;
+        size_t pos;
+
+        memset(&cfg, 0, sizeof(cfg));
+        if (len < 6U) {
+            return ESP_GATT_INVALID_ATTR_LEN;
+        }
+        host_len = data[1];
+        if (host_len == 0U || host_len >= sizeof(cfg.host) ||
+            (uint16_t)(2U + host_len + 4U) > len) {
+            return ESP_GATT_INVALID_ATTR_LEN;
+        }
+        memcpy(cfg.host, data + 2U, host_len);
+        cfg.host[host_len] = '\0';
+        pos = 2U + host_len;
+        cfg.port = get_u16(data + pos);
+        pos += 2U;
+        prefix_len = data[pos++];
+        if (prefix_len >= sizeof(cfg.topic_prefix) ||
+            (uint16_t)(pos + prefix_len + 1U) > len) {
+            return ESP_GATT_INVALID_ATTR_LEN;
+        }
+        if (prefix_len > 0U) {
+            memcpy(cfg.topic_prefix, data + pos, prefix_len);
+            cfg.topic_prefix[prefix_len] = '\0';
+        } else {
+            strlcpy(cfg.topic_prefix, "vaka", sizeof(cfg.topic_prefix));
+        }
+        pos += prefix_len;
+        switch_now = data[pos];
+        if (vaka_mqtt_save_config(&cfg) != ESP_OK) {
+            return ESP_GATT_INTERNAL_ERROR;
+        }
+        if (switch_now != 0U) {
+            (void)vaka_transport_save_mode(VAKA_TRANSPORT_MQTT);
+            schedule_reboot_ms(600U);
+        }
+        break;
+    }
+    case CMD_SET_TRANSPORT: {
+        if (len < 2U || data[1] > (uint8_t)VAKA_TRANSPORT_MQTT) {
+            return ESP_GATT_INVALID_ATTR_LEN;
+        }
+        if (vaka_transport_save_mode((vaka_transport_mode_t)data[1]) != ESP_OK) {
             return ESP_GATT_INTERNAL_ERROR;
         }
         schedule_reboot_ms(600U);

@@ -255,6 +255,20 @@ void main() {
       expect(utf8.decode(wifi.sublist(13)), 's3cr3t!');
       expect(RadarCommands.wifiRole(WifiRole.dedicatedAp), <int>[0x0E, 1]);
       expect(RadarCommands.wifiRole(WifiRole.sensorSta), <int>[0x0E, 0]);
+      final mqtt = RadarCommands.mqttConfig(
+        host: '192.168.1.50',
+        port: 1883,
+        topicPrefix: 'vaka',
+        switchToMqtt: true,
+      );
+      expect(mqtt[0], RadarCommands.opSetMqttConfig);
+      expect(mqtt[1], 12);
+      expect(utf8.decode(mqtt.sublist(2, 14)), '192.168.1.50');
+      expect(ByteData.sublistView(mqtt).getUint16(14, Endian.little), 1883);
+      expect(mqtt[16], 4);
+      expect(utf8.decode(mqtt.sublist(17, 21)), 'vaka');
+      expect(mqtt[21], 1);
+      expect(RadarCommands.transport(true), <int>[0x10, 1]);
     });
   });
 

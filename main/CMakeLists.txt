@@ -6,6 +6,7 @@ idf_component_register(
         "csi_doppler.c"
         "csi_ml.c"
         "csi_shadow.c"
+        "mqtt_service.c"
     INCLUDE_DIRS
         "."
     REQUIRES

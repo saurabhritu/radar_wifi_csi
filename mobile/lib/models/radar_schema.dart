@@ -548,6 +548,8 @@ class RadarCommands {
   static const int opSetMotionThreshold = 0x0C;
   static const int opSetWifiCreds = 0x0D;
   static const int opSetWifiRole = 0x0E;
+  static const int opSetMqttConfig = 0x0F;
+  static const int opSetTransport = 0x10;
 
   static Uint8List simple(int opcode) => Uint8List.fromList([opcode]);
 
@@ -592,4 +594,36 @@ class RadarCommands {
   /// Build `[0x0E][role]` payload (0 = sensor STA, 1 = dedicated AP).
   static Uint8List wifiRole(WifiRole role) =>
       Uint8List.fromList([opSetWifiRole, role.code]);
+
+  /// Build `[0x0F][hostLen][host][portLe16][prefixLen][prefix][switchNow]`.
+  static Uint8List mqttConfig({
+    required String host,
+    int port = 1883,
+    String topicPrefix = 'vaka',
+    bool switchToMqtt = true,
+  }) {
+    final hostBytes = utf8.encode(host.trim());
+    final prefixBytes = utf8.encode(
+      topicPrefix.trim().isEmpty ? 'vaka' : topicPrefix.trim(),
+    );
+    final hLen = hostBytes.length > 63 ? 63 : hostBytes.length;
+    final pLen = prefixBytes.length > 31 ? 31 : prefixBytes.length;
+    final out = Uint8List(6 + hLen + pLen);
+    final bd = ByteData.sublistView(out);
+    out[0] = opSetMqttConfig;
+    out[1] = hLen;
+    out.setRange(2, 2 + hLen, hostBytes);
+    var pos = 2 + hLen;
+    bd.setUint16(pos, port.clamp(1, 65535), Endian.little);
+    pos += 2;
+    out[pos++] = pLen;
+    out.setRange(pos, pos + pLen, prefixBytes);
+    pos += pLen;
+    out[pos] = switchToMqtt ? 1 : 0;
+    return out;
+  }
+
+  /// Build `[0x10][mode]` payload (0 = BLE, 1 = MQTT).
+  static Uint8List transport(bool mqttMode) =>
+      Uint8List.fromList([opSetTransport, mqttMode ? 1 : 0]);
 }

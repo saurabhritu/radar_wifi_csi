@@ -14,6 +14,7 @@
 #include "esp_idf_version.h"
 #include "esp_log.h"
 #include "ble_service.h"
+#include "mqtt_service.h"
 #include "nvs_flash.h"
 #include "wifi_csi.h"
 #include <stdbool.h>
@@ -70,9 +71,12 @@ void app_main(void) {
   };
   ESP_ERROR_CHECK(csi_engine_init(&csi_cfg));
 
-  /* ── 3. Start BLE GATT service (Wi-Fi + BLE coexistence) ── */
-  ESP_ERROR_CHECK(ble_service_start());
-
-  ESP_LOGI(TAG, "System ready. Connect with the Vaka app via BLE (%s).",
-           RADAR_BLE_DEVICE_NAME);
+  /* ── 3. Start EITHER BLE OR MQTT (mutually exclusive — never both) ── */
+  if (vaka_transport_load_mode() == VAKA_TRANSPORT_MQTT) {
+    ESP_LOGI(TAG, "Transport mode: MQTT-only (BLE disabled for clean CSI).");
+    ESP_ERROR_CHECK(vaka_mqtt_service_start());
+  } else {
+    ESP_LOGI(TAG, "Transport mode: BLE (%s).", RADAR_BLE_DEVICE_NAME);
+    ESP_ERROR_CHECK(ble_service_start());
+  }
 }

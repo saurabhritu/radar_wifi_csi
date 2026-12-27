@@ -44,6 +44,7 @@ static httpd_handle_t s_server = NULL;
 static int s_clients[WS_MAX_CLIENTS];
 static TaskHandle_t s_ws_task = NULL;
 static TaskHandle_t s_mdns_task = NULL;
+static bool s_ws_include_amps = true; /* toggleable via amps:0 / amps:1 */
 
 static void init_clients(void)
 {
@@ -92,6 +93,10 @@ static void handle_ws_cmd(const char *cmd)
         csi_engine_set_raw_logging(true);
     } else if (strcmp(cmd, "raw:0") == 0) {
         csi_engine_set_raw_logging(false);
+    } else if (strcmp(cmd, "amps:1") == 0) {
+        s_ws_include_amps = true;
+    } else if (strcmp(cmd, "amps:0") == 0) {
+        s_ws_include_amps = false;
     } else if (strcmp(cmd, "role:ap") == 0) {
         (void)csi_engine_set_wifi_role(CSI_WIFI_ROLE_DEDICATED_AP);
         vTaskDelay(pdMS_TO_TICKS(200));
@@ -228,7 +233,7 @@ static size_t format_telemetry_json(char *out, size_t out_sz)
         return 0U;
     }
     size_t pos = (size_t)n;
-    uint8_t amp_count = st.num_subcarriers;
+    uint8_t amp_count = s_ws_include_amps ? st.num_subcarriers : 0U;
     if (amp_count > 64U) {
         amp_count = 64U;
     }

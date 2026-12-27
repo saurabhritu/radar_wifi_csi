@@ -39,6 +39,7 @@ static const char *TAG = "vaka_mqtt";
 #define MQTT_WIFI_FALLBACK_MS  60000U /* auto-revert to BLE if no Wi-Fi */
 
 static TaskHandle_t s_mqtt_task = NULL;
+static bool s_mqtt_include_amps = false; /* off by default for clean CSI; toggle via amps:1/0 */
 
 /* ───────── NVS helpers ───────── */
 
@@ -263,7 +264,7 @@ static bool mqtt_subscribe(int sock, const char *topic, uint16_t packet_id)
 
 static bool mqtt_publish_qos0(int sock, const char *topic, const char *payload)
 {
-    static uint8_t pkt[576];
+    static uint8_t pkt[1152];
     size_t tlen = strlen(topic);
     size_t plen = strlen(payload);
     size_t rem = 2U + tlen + plen;
@@ -295,6 +296,10 @@ static void handle_cmd_payload(const char *cmd)
         csi_engine_set_raw_logging(true);
     } else if (strcmp(cmd, "raw:0") == 0) {
         csi_engine_set_raw_logging(false);
+    } else if (strcmp(cmd, "amps:1") == 0) {
+        s_mqtt_include_amps = true;
+    } else if (strcmp(cmd, "amps:0") == 0) {
+        s_mqtt_include_amps = false;
     } else if (strcmp(cmd, "transport:ble") == 0) {
         (void)vaka_transport_save_mode(VAKA_TRANSPORT_BLE);
         vTaskDelay(pdMS_TO_TICKS(200));
@@ -377,7 +382,7 @@ static void mqtt_task(void *arg)
     vaka_mqtt_config_t cfg;
     char telem_topic[48];
     char cmd_topic[48];
-    char payload[480];
+    static char payload[1024];
     uint32_t wifi_wait_ms = 0;
     uint32_t ping_acc_ms = 0;
     int sock = -1;
@@ -446,18 +451,26 @@ static void mqtt_task(void *arg)
 
         drain_incoming(sock);
 
-        const char *ml_str = "none";
+        const char *ml_str = "empty";
         float ml_conf = 0.0f;
         float bpm = 0.0f;
         float d_breath = 0.0f;
         float d_micro = 0.0f;
         float d_macro = 0.0f;
         float ph_var = 0.0f;
+        bool sh_ready = false;
+        bool breath_ready = false;
+        bool trained = false;
         bool agree = false;
+        uint32_t inf_cnt = 0;
 #ifdef CONFIG_VAKA_SHADOW_ENABLE
         csi_shadow_status_t sh;
         csi_shadow_get_status(&sh);
-        if ((sh.flags & VAKA_SHADOW_FLAG_READY) != 0U) {
+        sh_ready = (sh.flags & VAKA_SHADOW_FLAG_READY) != 0U;
+        breath_ready = (sh.flags & VAKA_SHADOW_FLAG_BREATH_READY) != 0U;
+        trained = (sh.flags & VAKA_SHADOW_FLAG_TRAINED) != 0U;
+        agree = (sh.flags & VAKA_SHADOW_FLAG_AGREE) != 0U;
+        if (sh_ready) {
             ml_str = csi_presence_state_to_string((csi_presence_state_t)sh.ml_state);
             ml_conf = sh.ml_confidence;
             bpm = sh.breathing_bpm;
@@ -465,23 +478,30 @@ static void mqtt_task(void *arg)
             d_micro = sh.doppler_micro_power;
             d_macro = sh.doppler_macro_power;
             ph_var = sh.phase_var;
-            agree = (sh.flags & VAKA_SHADOW_FLAG_AGREE) != 0U;
+            inf_cnt = sh.inference_count;
         }
 #endif
 
-        snprintf(
+        int n = snprintf(
             payload, sizeof(payload),
             "{\"ts_us\":%llu,\"truth\":\"%s\",\"fsm\":\"%s\",\"ml\":\"%s\","
-            "\"agree\":%s,\"ml_conf\":%.3f,\"motion\":%.3f,\"micro\":%.3f,"
-            "\"occ\":%.3f,\"stab\":%.3f,\"bpm\":%.1f,"
-            "\"d_breath\":%.6f,\"d_micro\":%.6f,\"d_macro\":%.6f,"
-            "\"ph_var\":%.4f,\"rate_hz\":%.2f,\"rssi\":%.1f,\"baseline\":%s}",
+            "\"sh_ready\":%s,\"breath_ready\":%s,\"trained\":%s,\"agree\":%s,"
+            "\"ml_conf\":%.3f,\"inf_cnt\":%lu,"
+            "\"motion\":%.3f,\"micro\":%.3f,\"occ\":%.3f,\"stab\":%.3f,"
+            "\"bpm\":%.1f,\"d_breath\":%.6f,\"d_micro\":%.6f,\"d_macro\":%.6f,"
+            "\"ph_var\":%.4f,\"rate_hz\":%.2f,\"rssi\":%.1f,"
+            "\"baseline\":%s,\"cal_pct\":%u,\"detect\":%s,"
+            "\"valid_sc\":%u,\"num_sc\":%u,\"role\":\"%s\",\"ip\":\"%s\",\"amps\":[",
             (unsigned long long)st.last_timestamp_us,
             st.manual_annotation,
             csi_presence_state_to_string(st.presence_state),
             ml_str,
+            sh_ready ? "true" : "false",
+            breath_ready ? "true" : "false",
+            trained ? "true" : "false",
             agree ? "true" : "false",
             (double)ml_conf,
+            (unsigned long)inf_cnt,
             (double)st.motion_score,
             (double)st.micro_motion_score,
             (double)st.occupancy_score,
@@ -493,7 +513,34 @@ static void mqtt_task(void *arg)
             (double)ph_var,
             (double)st.packet_rate_hz,
             (double)st.rssi_avg,
-            st.baseline_ready ? "true" : "false");
+            st.baseline_ready ? "true" : "false",
+            (unsigned)st.calibration_percent,
+            st.detection_enabled ? "true" : "false",
+            (unsigned)st.valid_subcarriers,
+            (unsigned)st.num_subcarriers,
+            csi_wifi_role_to_string(st.wifi_role),
+            st.remote_addr);
+        if (n > 0 && (size_t)n < sizeof(payload)) {
+            size_t pos = (size_t)n;
+            uint8_t amp_count = s_mqtt_include_amps ? st.num_subcarriers : 0U;
+            if (amp_count > 64U) {
+                amp_count = 64U;
+            }
+            for (uint8_t i = 0; i < amp_count; i++) {
+                int w = snprintf(payload + pos, sizeof(payload) - pos,
+                                 i == 0 ? "%.1f" : ",%.1f",
+                                 (double)st.amplitudes[i]);
+                if (w <= 0 || pos + (size_t)w + 3U >= sizeof(payload)) {
+                    break;
+                }
+                pos += (size_t)w;
+            }
+            if (pos + 2U < sizeof(payload)) {
+                payload[pos++] = ']';
+                payload[pos++] = '}';
+                payload[pos] = '\0';
+            }
+        }
 
         if (!mqtt_publish_qos0(sock, telem_topic, payload)) {
             close(sock);

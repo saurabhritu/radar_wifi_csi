@@ -444,6 +444,19 @@ class _DeviceScreenState extends State<DeviceScreen> {
                           .toList(),
                     ),
                     const SizedBox(height: 12),
+                    if (controller.isRemoteStream) ...<Widget>[
+                      const Hairline(),
+                      const SizedBox(height: 6),
+                      VakaSwitchTile(
+                        title: 'Waveform stream (amps)',
+                        description:
+                            'Sends 64-SC amplitudes over Wi-Fi. Turn off '
+                            'during clean CSI data collection.',
+                        value: controller.waveformEnabled,
+                        onChanged: (v) => controller.setWaveformStream(v),
+                      ),
+                      const SizedBox(height: 6),
+                    ],
                     Row(
                       children: <Widget>[
                         Expanded(

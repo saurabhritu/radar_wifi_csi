@@ -1,6 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:io' show Directory, File, Platform, WebSocket;
+import 'dart:io' show Directory, File, Platform, Socket, WebSocket;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter_reactive_ble/flutter_reactive_ble.dart';
@@ -100,6 +100,21 @@ class RadarController extends ChangeNotifier {
   bool get isWebSocket => _wsConnected;
   String _wsHost = 'vaka.local';
   String get wsHost => _wsHost;
+
+  // Optional zero-dependency MQTT 3.1.1 client (same UI).
+  Socket? _mqttSocket;
+  StreamSubscription<Uint8List>? _mqttSub;
+  Timer? _mqttPingTimer;
+  final List<int> _mqttBuf = <int>[];
+  bool _mqttConnected = false;
+  bool get isMqtt => _mqttConnected;
+  bool get isRemoteStream => _wsConnected || _mqttConnected;
+  String _mqttHost = 'test.mosquitto.org';
+  String get mqttHost => _mqttHost;
+  int _mqttPort = 1883;
+  String _mqttPrefix = 'vaka';
+  bool _waveformEnabled = true;
+  bool get waveformEnabled => _waveformEnabled;
 
   final List<AmplitudeFrame> _amplitudeHistory = [];
   List<AmplitudeFrame> get amplitudeHistory =>
@@ -339,6 +354,7 @@ class RadarController extends ChangeNotifier {
       _connectedId = url;
       _phase = ConnectionPhase.connected;
       _shadowAvailable = true;
+      _waveformEnabled = true;
       _telemetry = null;
       _shadow = null;
       _info = null;
@@ -499,6 +515,183 @@ class RadarController extends ChangeNotifier {
     socket.add(cmd);
   }
 
+  void _sendRemoteCmd(String cmd) {
+    if (_wsConnected) {
+      _sendWsCmd(cmd);
+    } else if (_mqttConnected) {
+      _mqttPublish('$_mqttPrefix/cmd', cmd);
+    }
+  }
+
+  Future<void> setWaveformStream(bool enabled) async {
+    _waveformEnabled = enabled;
+    _sendRemoteCmd(enabled ? 'amps:1' : 'amps:0');
+    notifyListeners();
+  }
+
+  List<int> _mqttVarLen(int value) {
+    final out = <int>[];
+    var v = value;
+    do {
+      var b = v % 128;
+      v ~/= 128;
+      if (v > 0) b |= 0x80;
+      out.add(b);
+    } while (v > 0);
+    return out;
+  }
+
+  List<int> _mqttStr(String s) {
+    final bytes = utf8.encode(s);
+    return <int>[(bytes.length >> 8) & 0xFF, bytes.length & 0xFF, ...bytes];
+  }
+
+  void _mqttPublish(String topic, String payload) {
+    final sock = _mqttSocket;
+    if (sock == null || !_mqttConnected) return;
+    final body = <int>[..._mqttStr(topic), ...utf8.encode(payload)];
+    sock.add(<int>[0x30, ..._mqttVarLen(body.length), ...body]);
+  }
+
+  Future<void> connectMqtt({
+    required String host,
+    int port = 1883,
+    String topicPrefix = 'vaka',
+  }) async {
+    if (isConnected || isConnecting) return;
+    stopScan();
+    final cleanHost = host.trim().isEmpty ? 'test.mosquitto.org' : host.trim();
+    final cleanPrefix =
+        topicPrefix.trim().isEmpty ? 'vaka' : topicPrefix.trim();
+    _mqttHost = cleanHost;
+    _mqttPort = port.clamp(1, 65535);
+    _mqttPrefix = cleanPrefix;
+    _errorMessage = null;
+    _phase = ConnectionPhase.connecting;
+    _connectedName = 'Vaka MQTT';
+    notifyListeners();
+    try {
+      final sock = await Socket.connect(
+        cleanHost,
+        _mqttPort,
+        timeout: const Duration(seconds: 10),
+      );
+      if (_disposed) {
+        sock.destroy();
+        return;
+      }
+      _mqttSocket = sock;
+      _mqttBuf.clear();
+      final cid = 'vaka-app-${DateTime.now().millisecondsSinceEpoch}';
+      final connBody = <int>[
+        ..._mqttStr('MQTT'),
+        0x04,
+        0x02,
+        0x00,
+        30,
+        ..._mqttStr(cid),
+      ];
+      sock.add(<int>[0x10, ..._mqttVarLen(connBody.length), ...connBody]);
+      final subTopic = '$cleanPrefix/telemetry';
+      final subBody = <int>[0x00, 0x01, ..._mqttStr(subTopic), 0x00];
+      sock.add(<int>[0x82, ..._mqttVarLen(subBody.length), ...subBody]);
+
+      _mqttConnected = true;
+      _connectedId = 'mqtt://$cleanHost:$_mqttPort/$cleanPrefix';
+      _phase = ConnectionPhase.connected;
+      _shadowAvailable = true;
+      _waveformEnabled = false;
+      _telemetry = null;
+      _shadow = null;
+      _info = null;
+      _amplitude = null;
+      _amplitudeHistory.clear();
+      _config = ConfigPacket.defaults();
+      _scoreHistory.clear();
+      _lastTelemetryAt = null;
+      _lastShadowAt = null;
+
+      _mqttSub?.cancel();
+      _mqttSub = sock.listen(
+        _onMqttBytes,
+        onDone: () {
+          if (_mqttConnected && !_disposed) {
+            _handleMqttClosed('MQTT connection closed.');
+          }
+        },
+        onError: (Object error) {
+          if (_mqttConnected && !_disposed) {
+            _handleMqttClosed('MQTT error: $error');
+          }
+        },
+      );
+      _mqttPingTimer?.cancel();
+      _mqttPingTimer = Timer.periodic(const Duration(seconds: 15), (_) {
+        if (_mqttConnected && _mqttSocket != null) {
+          _mqttSocket!.add(const <int>[0xC0, 0x00]);
+        }
+      });
+      notifyListeners();
+    } catch (error) {
+      if (_disposed) return;
+      _mqttSocket?.destroy();
+      _mqttSocket = null;
+      _mqttConnected = false;
+      _phase = ConnectionPhase.idle;
+      _errorMessage = 'Could not reach MQTT $cleanHost:$_mqttPort: $error';
+      notifyListeners();
+    }
+  }
+
+  void _onMqttBytes(Uint8List chunk) {
+    _mqttBuf.addAll(chunk);
+    while (_mqttBuf.length >= 2) {
+      final ptype = _mqttBuf[0] & 0xF0;
+      var idx = 1;
+      var mult = 1;
+      var rem = 0;
+      var complete = false;
+      while (idx < _mqttBuf.length) {
+        final digit = _mqttBuf[idx++];
+        rem += (digit & 0x7F) * mult;
+        mult *= 128;
+        if ((digit & 0x80) == 0) {
+          complete = true;
+          break;
+        }
+      }
+      if (!complete || idx + rem > _mqttBuf.length) {
+        break;
+      }
+      final body = Uint8List.fromList(_mqttBuf.sublist(idx, idx + rem));
+      _mqttBuf.removeRange(0, idx + rem);
+      if (ptype == 0x30 && body.length >= 2) {
+        final tlen = (body[0] << 8) | body[1];
+        if (2 + tlen <= body.length) {
+          final payload = utf8.decode(
+            body.sublist(2 + tlen),
+            allowMalformed: true,
+          );
+          _handleWsMessage(payload);
+        }
+      }
+    }
+  }
+
+  void _handleMqttClosed(String message) {
+    _mqttPingTimer?.cancel();
+    _mqttPingTimer = null;
+    _mqttSub?.cancel();
+    _mqttSub = null;
+    _mqttSocket?.destroy();
+    _mqttSocket = null;
+    _mqttConnected = false;
+    _phase = ConnectionPhase.idle;
+    _connectedId = null;
+    _errorMessage = message;
+    notifyListeners();
+  }
+
   void _handleDisconnected({required bool wasConnected}) {
     _connectTimer?.cancel();
     _connectTimer = null;
@@ -531,6 +724,13 @@ class RadarController extends ChangeNotifier {
     _ws?.close();
     _ws = null;
     _wsConnected = false;
+    _mqttPingTimer?.cancel();
+    _mqttPingTimer = null;
+    _mqttSub?.cancel();
+    _mqttSub = null;
+    _mqttSocket?.destroy();
+    _mqttSocket = null;
+    _mqttConnected = false;
     _service.disconnect();
     _phase = ConnectionPhase.idle;
     _connectedId = null;
@@ -739,8 +939,8 @@ class RadarController extends ChangeNotifier {
   }
 
   Future<void> setDetection(bool enabled) async {
-    if (_wsConnected) {
-      _sendWsCmd(enabled ? 'detect:1' : 'detect:0');
+    if (isRemoteStream) {
+      _sendRemoteCmd(enabled ? 'detect:1' : 'detect:0');
       return;
     }
     final current = _config ?? ConfigPacket.defaults();
@@ -753,8 +953,8 @@ class RadarController extends ChangeNotifier {
   }
 
   Future<void> setRawLogging(bool enabled) async {
-    if (_wsConnected) {
-      _sendWsCmd(enabled ? 'raw:1' : 'raw:0');
+    if (isRemoteStream) {
+      _sendRemoteCmd(enabled ? 'raw:1' : 'raw:0');
       return;
     }
     final current = _config ?? ConfigPacket.defaults();
@@ -810,8 +1010,8 @@ class RadarController extends ChangeNotifier {
   }
 
   Future<void> setAnnotation(String annotation) async {
-    if (_wsConnected) {
-      _sendWsCmd('truth:${annotation.trim().isEmpty ? 'none' : annotation.trim()}');
+    if (isRemoteStream) {
+      _sendRemoteCmd('truth:${annotation.trim().isEmpty ? 'none' : annotation.trim()}');
       return;
     }
     await _sendCommand(RadarCommands.annotation(annotation));
@@ -826,8 +1026,8 @@ class RadarController extends ChangeNotifier {
   }
 
   Future<void> setWifiRole(WifiRole role) async {
-    if (_wsConnected) {
-      _sendWsCmd(role == WifiRole.dedicatedAp ? 'role:ap' : 'role:sta');
+    if (isRemoteStream) {
+      _sendRemoteCmd(role == WifiRole.dedicatedAp ? 'role:ap' : 'role:sta');
       return;
     }
     await _sendCommand(RadarCommands.wifiRole(role));
@@ -904,8 +1104,8 @@ class RadarController extends ChangeNotifier {
   }
 
   Future<void> recalibrate() async {
-    if (_wsConnected) {
-      _sendWsCmd('recal');
+    if (isRemoteStream) {
+      _sendRemoteCmd('recal');
       return;
     }
     await _sendCommand(RadarCommands.simple(RadarCommands.opRecalibrate));
@@ -949,6 +1149,9 @@ class RadarController extends ChangeNotifier {
     _stalenessTimer?.cancel();
     _wsSub?.cancel();
     _ws?.close();
+    _mqttPingTimer?.cancel();
+    _mqttSub?.cancel();
+    _mqttSocket?.destroy();
     _service.dispose();
     super.dispose();
   }

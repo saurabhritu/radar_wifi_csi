@@ -19,16 +19,25 @@ class ConnectScreen extends StatefulWidget {
 class _ConnectScreenState extends State<ConnectScreen> {
   bool _hasScanned = false;
   late final TextEditingController _wsHostController;
+  late final TextEditingController _mqttHostController;
+  late final TextEditingController _mqttPortController;
+  late final TextEditingController _mqttPrefixController;
 
   @override
   void initState() {
     super.initState();
     _wsHostController = TextEditingController(text: 'vaka.local');
+    _mqttHostController = TextEditingController(text: 'test.mosquitto.org');
+    _mqttPortController = TextEditingController(text: '1883');
+    _mqttPrefixController = TextEditingController(text: 'vaka');
   }
 
   @override
   void dispose() {
     _wsHostController.dispose();
+    _mqttHostController.dispose();
+    _mqttPortController.dispose();
+    _mqttPrefixController.dispose();
     super.dispose();
   }
 
@@ -184,6 +193,65 @@ class _ConnectScreenState extends State<ConnectScreen> {
                                       ),
                               icon: const Icon(Icons.wifi_rounded, size: 18),
                               label: const Text('Connect via Wi-Fi'),
+                            ),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(height: 14),
+                      VakaCard(
+                        padding: const EdgeInsets.all(16),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: <Widget>[
+                            const MicroLabel('Or connect over MQTT'),
+                            const SizedBox(height: 10),
+                            TextField(
+                              controller: _mqttHostController,
+                              textInputAction: TextInputAction.next,
+                              decoration: const InputDecoration(
+                                labelText: 'Broker host / IP',
+                                hintText: 'test.mosquitto.org',
+                              ),
+                            ),
+                            const SizedBox(height: 10),
+                            Row(
+                              children: <Widget>[
+                                Expanded(
+                                  child: TextField(
+                                    controller: _mqttPortController,
+                                    keyboardType: TextInputType.number,
+                                    decoration: const InputDecoration(
+                                      labelText: 'Port',
+                                    ),
+                                  ),
+                                ),
+                                const SizedBox(width: 10),
+                                Expanded(
+                                  flex: 2,
+                                  child: TextField(
+                                    controller: _mqttPrefixController,
+                                    decoration: const InputDecoration(
+                                      labelText: 'Topic prefix',
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                            const SizedBox(height: 10),
+                            OutlinedButton.icon(
+                              onPressed: controller.isConnecting
+                                  ? null
+                                  : () => controller.connectMqtt(
+                                        host: _mqttHostController.text,
+                                        port:
+                                            int.tryParse(
+                                              _mqttPortController.text.trim(),
+                                            ) ??
+                                            1883,
+                                        topicPrefix: _mqttPrefixController.text,
+                                      ),
+                              icon: const Icon(Icons.hub_rounded, size: 18),
+                              label: const Text('Connect via MQTT'),
                             ),
                           ],
                         ),

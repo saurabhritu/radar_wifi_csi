@@ -476,9 +476,10 @@ Vaka supports three selectable transport modes saved in NVS (plus a local WebSoc
 | **BLE + MQTT** | `2` | Both active simultaneously | Live threshold tuning + remote MQTT logging |
 
 ### MQTT 3.1.1 (`main/mqtt_service.c` & `analysis/mqtt_logger.py`)
-- Default broker: **`test.mosquitto.org:1883`**, topic prefix **`vaka`** (editable over BLE `0x0F` and saved in NVS). *Note: `test.mosquitto.org` is a public, unencrypted test broker—use a unique prefix or a local broker for private sessions.*
-- Publishes **2 Hz QoS 0 JSON** to `<prefix>/telemetry` (`ts_us`, `truth`, `fsm`, `ml`, `agree`, `ml_conf`, `motion`, `micro`, `occ`, `stab`, `bpm`, `d_breath`, `d_micro`, `d_macro`, `ph_var`, `rate_hz`, `rssi`, `baseline`).
-- Subscribes to `<prefix>/cmd`: `truth:<label>`, `detect:1|0`, `recal`, `raw:1|0`, `role:sta|ap`, `transport:ble|mqtt|both`.
+- Default broker: **`test.mosquitto.org:1883`**, topic prefix **`vaka`** (editable over BLE `0x0F` and saved in NVS). Uses a 5 s handshake timeout and unique MAC-based client ID (`vaka-<mac3>`). *Note: `test.mosquitto.org` is a public, unencrypted test broker—use a unique prefix or a local broker for private sessions.*
+- Publishes **2 Hz QoS 0 JSON** to `<prefix>/telemetry` (unified schema matching WebSocket; `amps` array is **off by default** for clean CSI logging and toggleable live via `amps:1` / `amps:0`).
+- Subscribes to `<prefix>/cmd`: `truth:<label>`, `detect:1|0`, `recal`, `raw:1|0`, `amps:1|0`, `role:sta|ap`, `transport:ble|mqtt|both`.
+- The Flutter **Connect** screen includes **Connect via MQTT** to open the exact same Live, Tune, Device, and CSV logger UI over MQTT.
 - Interactive laptop logger + ground-truth labeller:
   ```bash
   python3 analysis/mqtt_logger.py --host test.mosquitto.org --out session1.csv
@@ -486,9 +487,9 @@ Vaka supports three selectable transport modes saved in NVS (plus a local WebSoc
 
 ### Headless WebSocket API + mDNS (`main/ws_service.c`)
 - Serves **`ws://vaka.local/ws`** (no webpage/HTML) whenever `CONFIG_VAKA_WS_ENABLE=y` and `CONFIG_HTTPD_WS_SUPPORT=y`.
-- Includes a zero-dependency UDP mDNS A-record responder for **`vaka.local`** (`224.0.0.251:5353`).
-- Streams the same 2 Hz JSON telemetry and accepts the same text commands as MQTT `<prefix>/cmd`.
-- The Flutter **Connect** screen includes **Connect via Wi-Fi** (default `vaka.local`, editable to an IP) to open the exact same Live, Tune, Device, and CSV logger interface over WebSocket.
+- Includes a zero-dependency UDP mDNS A-record responder for **`vaka.local`** (`224.0.0.251:5353`). *Note: on Android builds that do not resolve `.local` mDNS names, enter the board's IPv4 address directly.*
+- Streams the unified JSON telemetry at **4 Hz** (with optional 64-subcarrier `amps` array, **on by default** and toggleable via `amps:1` / `amps:0`) and accepts the same text commands as MQTT `<prefix>/cmd`.
+- The Flutter **Connect** screen includes **Connect via Wi-Fi** (default `vaka.local`, editable to an IP) to open the exact same Live, Tune, Device, and CSV logger interface over WebSocket (with clamped cubic Bezier spline smoothing on live charts).
 
 ### On-Phone CSV Logger & Ground-Truth Labels
 - The **Device** tab includes **CSV logger** (`Record` / `Stop` / `Save` / `Copy` / `Clear`) logging 10 Hz FSM scores, shadow Doppler/ML outputs, and human truth tags directly on-phone (saves `vaka_session_<timestamp>.csv` to Android Downloads).
@@ -531,5 +532,5 @@ Vaka includes a strictly additive **Phase/Doppler + ML shadow pipeline** to benc
 | Firmware (`esp32s3`, ESP-IDF v6.0) | protocol v2 / `1.2.0`; 4-state FSM, Doppler/ML shadow engine, NVS Wi-Fi/role config, MQTT 3.1.1, headless WebSocket + mDNS (`vaka.local`) |
 | Offline pipeline (`analysis/`) | `doppler.py`, `train.py` (LOO-session CV + C header export), `mqtt_logger.py` interactive truth labeller |
 | BLE GATT service | `0002`–`0006` unchanged + optional `0007` shadow telemetry (`36 B`, 16/32 attrs) + opcodes `0x0D`–`0x10` |
-| Flutter app (`mobile/`) | `flutter analyze` clean, 14/14 tests pass; BLE + WebSocket client, shadow comparison card, Wi-Fi/role/MQTT config, on-phone CSV logger |
+| Flutter app (`mobile/`) | `flutter analyze` clean, 14/14 tests pass; BLE + WebSocket + MQTT clients, shadow comparison card, spline charts, optional waveform toggle, Wi-Fi/role/MQTT config, on-phone CSV logger |
 | Serial logging | `CSI_DATA_HEADER` + `CSI_DATA` rows with micro-motion fields and raw IQ vector (`CONFIG_VAKA_RAW_LOG_INTERVAL_US`) |

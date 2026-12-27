@@ -464,6 +464,21 @@ class RadarController extends ChangeNotifier {
       _config = (_config ?? ConfigPacket.defaults()).copyWith(
         detectionEnabled: detect,
       );
+      final rawAmps = map['amps'];
+      if (rawAmps is List && rawAmps.isNotEmpty) {
+        final amps = rawAmps
+            .map((e) => (e as num).toDouble())
+            .toList(growable: false);
+        _handleAmplitude(
+          AmplitudeFrame(
+            version: RadarGatt.protocolVersion,
+            seq: (map['inf_cnt'] as num?)?.toInt() ?? 0,
+            count: amps.length,
+            validSubcarriers: (map['valid_sc'] as num?)?.toInt() ?? 0,
+            amplitudes: amps,
+          ),
+        );
+      }
       _handleShadow(sh);
       _handleTelemetry(telem);
     } catch (_) {

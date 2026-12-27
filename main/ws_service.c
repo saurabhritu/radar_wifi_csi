@@ -35,7 +35,7 @@
 static const char *TAG = "vaka_ws";
 
 #define WS_HOSTNAME      "vaka"
-#define WS_PUSH_MS       500U   /* 2 Hz JSON telemetry */
+#define WS_PUSH_MS       250U   /* 4 Hz JSON telemetry + amplitude spectrum */
 #define WS_MAX_CLIENTS   4U
 #define MDNS_ADDR        "224.0.0.251"
 #define MDNS_PORT        5353U
@@ -195,7 +195,7 @@ static size_t format_telemetry_json(char *out, size_t out_sz)
         "\"bpm\":%.1f,\"d_breath\":%.6f,\"d_micro\":%.6f,\"d_macro\":%.6f,"
         "\"ph_var\":%.4f,\"rate_hz\":%.2f,\"rssi\":%.1f,"
         "\"baseline\":%s,\"cal_pct\":%u,\"detect\":%s,"
-        "\"valid_sc\":%u,\"num_sc\":%u,\"role\":\"%s\",\"ip\":\"%s\"}",
+        "\"valid_sc\":%u,\"num_sc\":%u,\"role\":\"%s\",\"ip\":\"%s\",\"amps\":[",
         (unsigned long long)st.last_timestamp_us,
         st.manual_annotation,
         csi_presence_state_to_string(st.presence_state),
@@ -224,12 +224,34 @@ static size_t format_telemetry_json(char *out, size_t out_sz)
         (unsigned)st.num_subcarriers,
         csi_wifi_role_to_string(st.wifi_role),
         st.remote_addr);
-    return (n > 0) ? (size_t)n : 0U;
+    if (n <= 0 || (size_t)n >= out_sz) {
+        return 0U;
+    }
+    size_t pos = (size_t)n;
+    uint8_t amp_count = st.num_subcarriers;
+    if (amp_count > 64U) {
+        amp_count = 64U;
+    }
+    for (uint8_t i = 0; i < amp_count; i++) {
+        int written = snprintf(out + pos, out_sz - pos,
+                               i == 0 ? "%.1f" : ",%.1f",
+                               (double)st.amplitudes[i]);
+        if (written <= 0 || pos + (size_t)written + 3U >= out_sz) {
+            break;
+        }
+        pos += (size_t)written;
+    }
+    if (pos + 2U < out_sz) {
+        out[pos++] = ']';
+        out[pos++] = '}';
+        out[pos] = '\0';
+    }
+    return pos;
 }
 
 static void ws_push_task(void *arg)
 {
-    char payload[544];
+    static char payload[1024];
     (void)arg;
 
     while (1) {

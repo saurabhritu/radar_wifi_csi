@@ -82,7 +82,7 @@ class _AmplitudeSpectrumPainter extends CustomPainter {
       return Offset(x, y);
     });
 
-    final line = _smoothPath(points);
+    final line = _smoothSplinePath(points, 0.0, size.height);
     final fill = Path.from(line)
       ..lineTo(size.width, size.height)
       ..lineTo(0, size.height)
@@ -112,29 +112,33 @@ class _AmplitudeSpectrumPainter extends CustomPainter {
     canvas.drawCircle(last, 2.2, Paint()..color = VakaPalette.fjord);
   }
 
-  Path _smoothPath(List<Offset> points) {
-    final path = Path()..moveTo(points.first.dx, points.first.dy);
-    if (points.length == 2) {
-      path.lineTo(points.last.dx, points.last.dy);
-      return path;
-    }
-    for (var i = 1; i < points.length - 1; i++) {
-      final current = points[i];
-      final next = points[i + 1];
-      final mid = Offset(
-        (current.dx + next.dx) / 2,
-        (current.dy + next.dy) / 2,
-      );
-      path.quadraticBezierTo(current.dx, current.dy, mid.dx, mid.dy);
-    }
-    path.lineTo(points.last.dx, points.last.dy);
-    return path;
-  }
-
   @override
   bool shouldRepaint(covariant _AmplitudeSpectrumPainter oldDelegate) {
     return !_sameDoubles(oldDelegate.values, values);
   }
+}
+
+/// Shared cubic Bezier spline with clamped vertical tangents (no overshoot).
+Path _smoothSplinePath(List<Offset> points, double minY, double maxY) {
+  final path = Path()..moveTo(points.first.dx, points.first.dy);
+  if (points.length == 2) {
+    path.lineTo(points.last.dx, points.last.dy);
+    return path;
+  }
+  const tension = 0.25;
+  for (var i = 0; i < points.length - 1; i++) {
+    final p0 = i == 0 ? points[i] : points[i - 1];
+    final p1 = points[i];
+    final p2 = points[i + 1];
+    final p3 = (i + 2 < points.length) ? points[i + 2] : p2;
+
+    final c1x = p1.dx + (p2.dx - p0.dx) * tension;
+    final c1y = (p1.dy + (p2.dy - p0.dy) * tension).clamp(minY, maxY);
+    final c2x = p2.dx - (p3.dx - p1.dx) * tension;
+    final c2y = (p2.dy - (p3.dy - p1.dy) * tension).clamp(minY, maxY);
+    path.cubicTo(c1x, c1y, c2x, c2y, p2.dx, p2.dy);
+  }
+  return path;
 }
 
 bool _sameDoubles(List<double> a, List<double> b) {
@@ -349,10 +353,7 @@ class _MotionHistoryPainter extends CustomPainter {
         final v = microValues[i].isFinite ? microValues[i] : 0.0;
         return Offset(x, yFor(v));
       });
-      final line = Path()..moveTo(points.first.dx, points.first.dy);
-      for (var i = 1; i < points.length; i++) {
-        line.lineTo(points[i].dx, points[i].dy);
-      }
+      final line = _smoothSplinePath(points, 0.0, size.height);
       canvas.drawPath(
         line,
         Paint()
@@ -373,10 +374,7 @@ class _MotionHistoryPainter extends CustomPainter {
         return Offset(x, yFor(v));
       });
 
-      final line = Path()..moveTo(points.first.dx, points.first.dy);
-      for (var i = 1; i < points.length; i++) {
-        line.lineTo(points[i].dx, points[i].dy);
-      }
+      final line = _smoothSplinePath(points, 0.0, size.height);
       final fill = Path.from(line)
         ..lineTo(size.width, size.height)
         ..lineTo(0, size.height)

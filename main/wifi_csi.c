@@ -2571,6 +2571,7 @@ esp_err_t csi_engine_set_wifi_credentials(const char *ssid, const char *password
 
     err = nvs_open("vaka_wifi", NVS_READWRITE, &nvs);
     if (err != ESP_OK) {
+        ESP_LOGE(TAG, "nvs_open(vaka_wifi) failed: %s", esp_err_to_name(err));
         return err;
     }
     err = nvs_set_str(nvs, "ssid", ssid);
@@ -2582,6 +2583,7 @@ esp_err_t csi_engine_set_wifi_credentials(const char *ssid, const char *password
     }
     nvs_close(nvs);
     if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Saving Wi-Fi creds to NVS failed: %s", esp_err_to_name(err));
         return err;
     }
 
@@ -2598,16 +2600,38 @@ esp_err_t csi_engine_set_wifi_credentials(const char *ssid, const char *password
     s_null_frame_ready = false;
     s_ap_bssid_valid = false;
     s_wifi_is_connected = false;
+    if (s_reconnect_timer) {
+        (void)xTimerStop(s_reconnect_timer, 0);
+    }
     if (s_wifi_event_group) {
         xEventGroupClearBits(s_wifi_event_group, WIFI_CONNECTED_BIT | WIFI_FAIL_BIT);
     }
     (void)esp_wifi_disconnect();
     err = esp_wifi_set_config(WIFI_IF_STA, &wifi_cfg);
     if (err != ESP_OK) {
-        return err;
+        ESP_LOGW(TAG, "esp_wifi_set_config returned %s; creds saved in NVS",
+                 esp_err_to_name(err));
+        /* Caller can schedule a clean reboot to apply the saved NVS creds. */
+        return ESP_ERR_WIFI_CONN;
     }
     ESP_LOGI(TAG, "Updated STA Wi-Fi SSID '%s' (saved to NVS); reconnecting", ssid);
-    return esp_wifi_connect();
+    err = esp_wifi_connect();
+    if (err == ESP_ERR_WIFI_CONN) {
+        /* Wi-Fi driver is already scanning/connecting; let the reconnect timer retry. */
+        ESP_LOGI(TAG, "Wi-Fi connect already in progress for '%s'", ssid);
+        if (s_reconnect_timer) {
+            (void)xTimerStart(s_reconnect_timer, 0);
+        }
+        return ESP_OK;
+    }
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "esp_wifi_connect returned %s; scheduling reconnect",
+                 esp_err_to_name(err));
+        if (s_reconnect_timer) {
+            (void)xTimerStart(s_reconnect_timer, 0);
+        }
+    }
+    return ESP_OK;
 }
 
 esp_err_t csi_engine_set_wifi_role(csi_wifi_role_t role)

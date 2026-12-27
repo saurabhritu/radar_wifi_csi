@@ -31,6 +31,7 @@
 #include "esp_mac.h"
 #include "esp_system.h"
 #include "esp_timer.h"
+#include "esp_wifi.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
@@ -831,7 +832,13 @@ static esp_gatt_status_t apply_command(const uint8_t *data, uint16_t len)
             memcpy(pass, data + 3U + ssid_len, pass_len);
         }
         pass[pass_len] = '\0';
-        if (csi_engine_set_wifi_credentials(ssid, pass) != ESP_OK) {
+        esp_err_t werr = csi_engine_set_wifi_credentials(ssid, pass);
+        if (werr == ESP_ERR_WIFI_CONN) {
+            /* Creds are already saved to NVS; reboot cleanly to apply. */
+            ESP_LOGI(TAG, "Rebooting to apply saved Wi-Fi credentials");
+            schedule_reboot_ms(600U);
+        } else if (werr != ESP_OK) {
+            ESP_LOGE(TAG, "CMD_SET_WIFI_CREDS failed: %s", esp_err_to_name(werr));
             return ESP_GATT_INTERNAL_ERROR;
         }
         break;

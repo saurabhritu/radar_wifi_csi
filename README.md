@@ -60,9 +60,12 @@ main/
   csi_ml.c/.h             lightweight Random Forest C inference engine
   csi_ml_model_default.h  untrained baseline heuristic tree bundle (fallback)
   csi_shadow.c/.h         low-priority read-only FreeRTOS shadow task
+  mqtt_service.c/.h       zero-dependency MQTT 3.1.1 client (NVS broker + mode)
+  ws_service.c/.h         headless WebSocket API (ws://vaka.local/ws) + mDNS
 analysis/
   doppler.py              offline phase sanitization, Doppler bands & 12-feature CSV export
   train.py                leave-one-session-out CV vs FSM + C header exporter
+  mqtt_logger.py          interactive MQTT telemetry CSV logger + human truth labeller
   requirements.txt        optional numpy / scikit-learn / matplotlib enhancements
   README.md               Phase 1 workflow guide
 mobile/                   Vaka Flutter companion app (Android + iOS)
@@ -305,6 +308,10 @@ Writes must be `40` bytes with version byte `2`. Valid finite values are applied
 | `0x0A` | ASCII | Set manual annotation (empty means `none`, max 23 chars) |
 | `0x0B` | f32 | Set notch frequency (Hz) |
 | `0x0C` | f32 | Set motion threshold |
+| `0x0D` | `[sLen][ssid][pLen][pass]` | Save router Wi-Fi credentials to NVS and reconnect |
+| `0x0E` | u8 role | Save Wi-Fi role (`0` STA, `1` AP) to NVS and reboot |
+| `0x0F` | `[hLen][host][port:u16LE][pLen][prefix][mode]` | Save MQTT config to NVS (`mode`: `0` save, `1` MQTT-only, `2` BLE+MQTT) |
+| `0x10` | u8 mode | Save transport mode (`0` BLE, `1` MQTT-only, `2` BLE+MQTT) and reboot |
 
 Command writes receive a GATT response: `ESP_GATT_OK`, `ESP_GATT_INVALID_ATTR_LEN` for malformed payloads, or `ESP_GATT_REQ_NOT_SUPPORTED` for unknown opcodes.
 
@@ -458,7 +465,38 @@ Both radios share the 2.4 GHz front end. The build enables:
 
 ---
 
-## 9. Shadow Doppler + ML pipeline (Phases 1–3)
+## 9. Connectivity Modes, MQTT & Headless WebSocket API
+
+Vaka supports three selectable transport modes saved in NVS (plus a local WebSocket backend when connected to Wi-Fi):
+
+| Mode | Code | Behavior | Best for |
+| --- | ---: | --- | --- |
+| **BLE only** *(default)* | `0` | Classic GATT v2 (`0002`–`0007`) | First-time setup, Wi-Fi/role config |
+| **MQTT only (BLE off)** | `1` | Zero BLE radio switching; auto-reverts to BLE after 60 s without Wi-Fi | **Recommended for clean CSI data collection** |
+| **BLE + MQTT** | `2` | Both active simultaneously | Live threshold tuning + remote MQTT logging |
+
+### MQTT 3.1.1 (`main/mqtt_service.c` & `analysis/mqtt_logger.py`)
+- Default broker: **`test.mosquitto.org:1883`**, topic prefix **`vaka`** (editable over BLE `0x0F` and saved in NVS). *Note: `test.mosquitto.org` is a public, unencrypted test broker—use a unique prefix or a local broker for private sessions.*
+- Publishes **2 Hz QoS 0 JSON** to `<prefix>/telemetry` (`ts_us`, `truth`, `fsm`, `ml`, `agree`, `ml_conf`, `motion`, `micro`, `occ`, `stab`, `bpm`, `d_breath`, `d_micro`, `d_macro`, `ph_var`, `rate_hz`, `rssi`, `baseline`).
+- Subscribes to `<prefix>/cmd`: `truth:<label>`, `detect:1|0`, `recal`, `raw:1|0`, `role:sta|ap`, `transport:ble|mqtt|both`.
+- Interactive laptop logger + ground-truth labeller:
+  ```bash
+  python3 analysis/mqtt_logger.py --host test.mosquitto.org --out session1.csv
+  ```
+
+### Headless WebSocket API + mDNS (`main/ws_service.c`)
+- Serves **`ws://vaka.local/ws`** (no webpage/HTML) whenever `CONFIG_VAKA_WS_ENABLE=y` and `CONFIG_HTTPD_WS_SUPPORT=y`.
+- Includes a zero-dependency UDP mDNS A-record responder for **`vaka.local`** (`224.0.0.251:5353`).
+- Streams the same 2 Hz JSON telemetry and accepts the same text commands as MQTT `<prefix>/cmd`.
+- The Flutter **Connect** screen includes **Connect via Wi-Fi** (default `vaka.local`, editable to an IP) to open the exact same Live, Tune, Device, and CSV logger interface over WebSocket.
+
+### On-Phone CSV Logger & Ground-Truth Labels
+- The **Device** tab includes **CSV logger** (`Record` / `Stop` / `Save` / `Copy` / `Clear`) logging 10 Hz FSM scores, shadow Doppler/ML outputs, and human truth tags directly on-phone (saves `vaka_session_<timestamp>.csv` to Android Downloads).
+- Quick ground-truth chips (`empty`, `presence`, `typing`, `walking`, `breathing`, `fan`) update `manual_annotation` on the ESP32 so BLE, MQTT, WebSocket, and USB serial logs stay synchronized.
+
+---
+
+## 10. Shadow Doppler + ML pipeline (Phases 1–3)
 
 Vaka includes a strictly additive **Phase/Doppler + ML shadow pipeline** to benchmark against the primary four-state FSM without altering FSM decisions:
 
@@ -475,7 +513,7 @@ Vaka includes a strictly additive **Phase/Doppler + ML shadow pipeline** to benc
 
 ---
 
-## 10. Limitations and responsible use
+## 11. Limitations and responsible use
 
 - **Presence taxonomy, not identification.** Vaka detects activity conditions; it does not count people reliably, identify individuals, or reconstruct gestures. Micro-motion is a relative band-energy score, not Doppler-resolved motion tracking.
 - **Environment sensitivity.** Multipath geometry, furniture, board placement, channel changes and nearby moving objects (fans, doors, curtains) affect the field. Recalibrate and re-run guided setup after material changes.
@@ -486,12 +524,12 @@ Vaka includes a strictly additive **Phase/Doppler + ML shadow pipeline** to benc
 
 ---
 
-## 11. Status
+## 12. Status
 
 | Component | State |
 | --- | --- |
-| Firmware (`esp32s3`, ESP-IDF v6.0) | protocol v2 / firmware `1.2.0`; 4-state FSM + read-only Doppler/ML shadow engine (`CONFIG_VAKA_SHADOW_ENABLE`) |
-| Offline pipeline (`analysis/`) | pure-Python Doppler/phase extraction, leave-one-session-out RF CV vs FSM, and C header export |
-| BLE GATT service | `0002`–`0006` unchanged + optional `0007` shadow telemetry (`36 B`, 16/32 GATT attrs) |
-| Flutter app (`mobile/`) | schema/widget tests + optional `0007` FSM vs Doppler/ML side-by-side comparison card |
+| Firmware (`esp32s3`, ESP-IDF v6.0) | protocol v2 / `1.2.0`; 4-state FSM, Doppler/ML shadow engine, NVS Wi-Fi/role config, MQTT 3.1.1, headless WebSocket + mDNS (`vaka.local`) |
+| Offline pipeline (`analysis/`) | `doppler.py`, `train.py` (LOO-session CV + C header export), `mqtt_logger.py` interactive truth labeller |
+| BLE GATT service | `0002`–`0006` unchanged + optional `0007` shadow telemetry (`36 B`, 16/32 attrs) + opcodes `0x0D`–`0x10` |
+| Flutter app (`mobile/`) | `flutter analyze` clean, 14/14 tests pass; BLE + WebSocket client, shadow comparison card, Wi-Fi/role/MQTT config, on-phone CSV logger |
 | Serial logging | `CSI_DATA_HEADER` + `CSI_DATA` rows with micro-motion fields and raw IQ vector (`CONFIG_VAKA_RAW_LOG_INTERVAL_US`) |

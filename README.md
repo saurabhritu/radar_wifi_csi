@@ -81,17 +81,17 @@ CMakeLists.txt            ESP-IDF project definition
 
 ### 3.1 Channel model
 
-For subcarrier \(k\) at time \(t\), the measured channel is the sum of propagation paths \(p\):
+For subcarrier $k$ at time $t$, the measured channel is the sum of propagation paths $p$:
 
-\[
+$$
 H_k(t) = \sum_p a_p(t)\, e^{-j 2\pi f_k \tau_p(t)}
-\]
+$$
 
-Vaka works on the amplitude magnitude \(|H_k(t)|\). To remove per-frame automatic gain control (AGC) and absolute path-loss effects, each frame is normalized by its own mean across usable subcarriers:
+Vaka works on the amplitude magnitude $|H_k(t)|$. To remove per-frame automatic gain control (AGC) and absolute path-loss effects, each frame is normalized by its own mean across usable subcarriers:
 
-\[
+$$
 A_k(t) = \frac{|H_k(t)|}{\frac{1}{K}\sum_{j=1}^{K}|H_j(t)|}
-\]
+$$
 
 Frames with too few usable subcarriers are ignored (`CSI_MIN_EFFECTIVE_SUBCARRIERS = 12`), weak frames below `-88 dBm` are dropped from the CSI queue, and an optional single-bin notch can be configured through the app or BLE command.
 
@@ -99,7 +99,7 @@ Frames with too few usable subcarriers are ignored (`CSI_MIN_EFFECTIVE_SUBCARRIE
 
 Each valid subcarrier keeps three exponential moving averages (EMAs), all operating on normalized amplitude:
 
-| State | EMA coefficient \(\alpha\) | Nominal time constant at 50 Hz | Role |
+| State | EMA coefficient $\alpha$ | Nominal time constant at 50 Hz | Role |
 | --- | ---: | ---: | --- |
 | `fast` | `0.42` | ~40 ms | Short-term response |
 | `slow` | `0.08` | ~250 ms | Intermediate response / occupancy carrier |
@@ -108,25 +108,25 @@ Each valid subcarrier keeps three exponential moving averages (EMAs), all operat
 Three raw energy families are derived per frame:
 
 - **Occupancy / presence energy**: deviation of the slow state from the adaptive empty-room baseline, averaged over subcarriers.
-- **Macro-motion energy**: \(|fast - slow|\), averaged plus peak-weighted (`0.65 × mean + 0.35 × peak`) to capture large, rapid multipath changes.
-- **Micro-motion energy**: \(|slow - micro|\), averaged plus peak-weighted (`0.70 × mean + 0.30 × peak`) to capture slower local perturbation above the very-slow background.
+- **Macro-motion energy**: $|fast - slow|$, averaged plus peak-weighted (`0.65 × mean + 0.35 × peak`) to capture large, rapid multipath changes.
+- **Micro-motion energy**: $|slow - micro|$, averaged plus peak-weighted (`0.70 × mean + 0.30 × peak`) to capture slower local perturbation above the very-slow background.
 - **Stability score**: how much of the current deviation is explained by occupancy rather than fast or micro movement:
 
-\[
+$$
 \text{stability} = \frac{E_{occ}}{E_{occ} + E_{motion,avg} + 1.5\,E_{micro} + \epsilon}
-\]
+$$
 
 Self-calibrating references keep the scores comparable across rooms and hardware:
 
-\[
+$$
 R_{occ} = \max\left(0.30,\; \text{floor}_{occ} + 2.0\,\text{jitter}_{occ}\right)
-\]
-\[
+$$
+$$
 R_{motion} = \max\left(0.20,\; \text{floor}_{motion} + 1.8\,\text{jitter}_{motion}\right)
-\]
-\[
+$$
+$$
 R_{micro} = \max\left(0.06,\; \text{floor}_{micro} + 2.2\,\text{jitter}_{micro}\right)
-\]
+$$
 
 The raw energies are divided by these references to produce relative scores (`occupancy_score`, `motion_score`, `micro_score`), which are smoothed with a short EMA (`α = 0.24`) before classification. Because thresholds act on dimensionless relative scores, no per-room absolute calibration constant is required; guided setup measures site-specific contrast instead.
 

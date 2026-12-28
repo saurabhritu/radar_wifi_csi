@@ -83,3 +83,6 @@ session*.csv
 *.suo       # Visual Studio Solution User Options
 *.sln.docstates # Visual Studio
 .vscode/ # VSCode specific files
+
+# Android package output
+*.apk

@@ -2,6 +2,8 @@
 
 ![Vaka project preview: ESP32-S3 Wi-Fi CSI human activity radar with presence, micro-motion and motion states](docs/social-preview.png)
 
+📖 **[Vaka Wiki](https://github.com/saurabhritu/radar_wifi_csi/wiki)** — architecture, signal processing, BLE/MQTT/WebSocket protocols, guided setup, mobile app, data analysis, build & flash, and troubleshooting.
+
 **Vaka** is an ESP32-S3 Wi-Fi Channel State Information (CSI) sensing platform that studies how a Wi-Fi ecosystem responds to an empty room, a still human body, small local movement, and gross movement. It combines on-device signal processing, a self-calibrating baseline, a four-state hysteresis classifier, a five-stage guided room setup, and a binary Bluetooth Low Energy (BLE) GATT interface exposed to a Flutter companion app.
 
 The project is positioned as **research-grade sensing infrastructure**, not a security product: it keeps sensing local, preserves raw serial observations for offline analysis, and documents its signal model, decision logic, wire formats, and known limits.
